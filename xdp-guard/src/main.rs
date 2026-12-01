@@ -223,7 +223,7 @@ async fn main() -> Result<()> {
                             single_iface.yellow(),
                             mode.green()
                         ),
-                        Err(e) if flags == XdpFlags::HW_MODE => {
+                        Err(e) if flags.contains(XdpFlags::HW_MODE) => {
                             eprintln!(
                                 "[!] HW offload attach failed on {} ({}), falling back to DRV/SKB...",
                                 single_iface, e
@@ -247,7 +247,7 @@ async fn main() -> Result<()> {
                                 );
                             }
                         }
-                        Err(e) if flags == XdpFlags::DRV_MODE => {
+                        Err(e) if flags.contains(XdpFlags::DRV_MODE) => {
                             eprintln!(
                                 "[!] Native DRV attach unsupported on {} ({}), falling back to SKB mode...",
                                 single_iface, e
