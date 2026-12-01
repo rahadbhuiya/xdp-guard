@@ -215,9 +215,55 @@ async fn main() -> Result<()> {
                 program.load().context("program.load() failed")?;
 
                 // Attach to each interface (multi-NIC / bonded LACP coordination - Issue #4)
+                // Automatically falls back hw -> drv -> skb when NIC driver lacks native XDP support.
                 for single_iface in &iface {
                     match program.attach(single_iface, flags) {
-                        Ok(_) => println!("[+] Attached XDP program to interface: {}", single_iface.yellow()),
+                        Ok(_) => println!(
+                            "[+] Attached XDP program to interface: {} (mode: {})",
+                            single_iface.yellow(),
+                            mode.green()
+                        ),
+                        Err(e) if flags == XdpFlags::HW_MODE => {
+                            eprintln!(
+                                "[!] HW offload attach failed on {} ({}), falling back to DRV/SKB...",
+                                single_iface, e
+                            );
+                            if program.attach(single_iface, XdpFlags::DRV_MODE).is_ok() {
+                                println!(
+                                    "[+] Attached XDP program to interface: {} (fallback mode: drv)",
+                                    single_iface.yellow()
+                                );
+                            } else if let Err(skb_err) =
+                                program.attach(single_iface, XdpFlags::SKB_MODE)
+                            {
+                                eprintln!(
+                                    "[!] Error attaching to {} in SKB fallback: {}",
+                                    single_iface, skb_err
+                                );
+                            } else {
+                                println!(
+                                    "[+] Attached XDP program to interface: {} (fallback mode: skb)",
+                                    single_iface.yellow()
+                                );
+                            }
+                        }
+                        Err(e) if flags == XdpFlags::DRV_MODE => {
+                            eprintln!(
+                                "[!] Native DRV attach unsupported on {} ({}), falling back to SKB mode...",
+                                single_iface, e
+                            );
+                            if let Err(skb_err) = program.attach(single_iface, XdpFlags::SKB_MODE) {
+                                eprintln!(
+                                    "[!] Error attaching to {} in SKB fallback: {}",
+                                    single_iface, skb_err
+                                );
+                            } else {
+                                println!(
+                                    "[+] Attached XDP program to interface: {} (fallback mode: skb)",
+                                    single_iface.yellow()
+                                );
+                            }
+                        }
                         Err(e) => eprintln!("[!] Error attaching to {}: {}", single_iface, e),
                     }
                 }
