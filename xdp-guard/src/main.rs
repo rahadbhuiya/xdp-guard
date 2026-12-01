@@ -13,7 +13,7 @@ pub mod intel;
 
 use anyhow::{Context, Result};
 use aya::{
-    maps::{Array, HashMap, Map, MapData},
+    maps::{Array, HashMap, Map, MapData, PerCpuArray},
     programs::{Xdp, XdpFlags},
     Ebpf,
 };
@@ -250,10 +250,10 @@ async fn main() -> Result<()> {
                 }
 
                 // Keep stats_map in memory for the active daemon loop
-                let stats_map: Option<Array<MapData, PacketStats>> =
+                let stats_map: Option<PerCpuArray<MapData, PacketStats>> =
                     bpf.take_map("STATS_MAP").and_then(|m| {
                         let _ = m.pin(format!("{}/stats", pin_path));
-                        Array::<MapData, PacketStats>::try_from(m).ok()
+                        PerCpuArray::<MapData, PacketStats>::try_from(m).ok()
                     });
 
                 println!(
@@ -286,6 +286,14 @@ async fn main() -> Result<()> {
             println!("Detaching XDP filter from {}...", iface.join(", "));
             #[cfg(target_os = "linux")]
             {
+                for single_iface in &iface {
+                    for mode_flag in ["xdp", "xdpdrv", "xdpgeneric", "xdpoffload"] {
+                        let _ = std::process::Command::new("ip")
+                            .args(["link", "set", "dev", single_iface, mode_flag, "off"])
+                            .status();
+                    }
+                    println!("[+] Detached XDP hook from interface: {}", single_iface.yellow());
+                }
                 let _ = std::fs::remove_dir_all(&pin_path);
                 println!("[+] Pinned maps unpinned from {} and interfaces cleaned.", pin_path);
             }
@@ -633,7 +641,29 @@ fn format_prometheus_metrics(stats: &PacketStats) -> String {
     )
 }
 
-async fn monitor_stats_loop(array: Array<MapData, PacketStats>) -> Result<()> {
+fn aggregate_per_cpu_stats(array: &PerCpuArray<MapData, PacketStats>) -> Option<PacketStats> {
+    let per_cpu = array.get(&0, 0).ok()?;
+    let mut total = PacketStats::default();
+    for s in per_cpu.iter() {
+        total.passed_packets += s.passed_packets;
+        total.passed_bytes += s.passed_bytes;
+        total.dropped_packets += s.dropped_packets;
+        total.dropped_bytes += s.dropped_bytes;
+        total.map_insert_failures += s.map_insert_failures;
+        total.admission_drops += s.admission_drops;
+        total.subnet_drops += s.subnet_drops;
+        total.tcp_syn_packets += s.tcp_syn_packets;
+        total.tcp_syn_drops += s.tcp_syn_drops;
+        total.udp_reflection_drops += s.udp_reflection_drops;
+        total.ipv6_subnet_drops += s.ipv6_subnet_drops;
+        total.ipv6_per_ip_drops += s.ipv6_per_ip_drops;
+        total.ipv6_blocklist_drops += s.ipv6_blocklist_drops;
+        total.icmpv6_flood_drops += s.icmpv6_flood_drops;
+    }
+    Some(total)
+}
+
+async fn monitor_stats_loop(array: PerCpuArray<MapData, PacketStats>) -> Result<()> {
     println!(
         "{:<8} | {:<18} | {:<18} | {:<9} | {:<8} | {:<9} | {:<9} | {:<10} | {:<8}",
         "TIME",
@@ -652,7 +682,7 @@ async fn monitor_stats_loop(array: Array<MapData, PacketStats>) -> Result<()> {
     let mut last_passed = 0;
 
     loop {
-        if let Ok(stats) = array.get(&0, 0) {
+        if let Some(stats) = aggregate_per_cpu_stats(&array) {
             let delta_passed = stats.passed_packets.saturating_sub(last_passed);
             let delta_dropped = stats.dropped_packets.saturating_sub(last_dropped);
             let total = delta_passed + delta_dropped;
@@ -703,8 +733,8 @@ async fn monitor_live_stats(stats_path: &str) -> Result<()> {
     {
         if Path::new(stats_path).exists() {
             let map_data = MapData::from_pin(stats_path)?;
-            let map = Map::Array(map_data);
-            let array = Array::<MapData, PacketStats>::try_from(map)?;
+            let map = Map::PerCpuArray(map_data);
+            let array = PerCpuArray::<MapData, PacketStats>::try_from(map)?;
             monitor_stats_loop(array).await?;
         } else {
             eprintln!(
@@ -844,8 +874,8 @@ async fn run_adaptive_tuner(
             last_check = std::time::Instant::now();
 
             if let Ok(map_data) = MapData::from_pin(&stats_path) {
-                let stats_array = Array::<MapData, PacketStats>::try_from(Map::Array(map_data))?;
-                if let Ok(stats) = stats_array.get(&0, 0) {
+                let stats_array = PerCpuArray::<MapData, PacketStats>::try_from(Map::PerCpuArray(map_data))?;
+                if let Some(stats) = aggregate_per_cpu_stats(&stats_array) {
                     let total_now = stats.passed_packets + stats.dropped_packets;
                     let diff = total_now.saturating_sub(last_total_packets);
                     last_total_packets = total_now;

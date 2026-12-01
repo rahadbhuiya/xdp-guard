@@ -18,7 +18,7 @@ use aya_ebpf::{
     bindings::xdp_action,
     helpers::bpf_ktime_get_ns,
     macros::{map, xdp},
-    maps::{Array, HashMap, LruHashMap, RingBuf},
+    maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     programs::XdpContext,
 };
 use network_types::{
@@ -87,16 +87,15 @@ static SUBNET_RATE_LIMIT_MAP: LruHashMap<u32, RateLimitState> = LruHashMap::<u32
 #[map]
 static RATE_LIMIT_MAP: LruHashMap<u32, RateLimitState> = LruHashMap::<u32, RateLimitState>::with_max_entries(131072, 0);
 
-/// Map 4: Shared Admission Limiter for Unseen Sources
-/// Index 0 stores the shared admission token bucket for incoming flows not yet in RATE_LIMIT_MAP.
-/// Under randomized-source floods, this admission pool drains in milliseconds,
-/// and all subsequent unseen packets are dropped at wire-speed with zero map churn.
+/// Map 4: Per-CPU Shared Admission Limiter for Unseen Sources
+/// Index 0 stores a per-CPU admission token bucket for incoming flows not yet in RATE_LIMIT_MAP.
+/// Eliminates cross-core cache-line contention on multi-core 10G/100G NICs.
 #[map]
-static ADMISSION_MAP: Array<RateLimitState> = Array::<RateLimitState>::with_max_entries(1, 0);
+static ADMISSION_MAP: PerCpuArray<RateLimitState> = PerCpuArray::<RateLimitState>::with_max_entries(1, 0);
 
-/// Map 5: Telemetry & Metrics Counters
+/// Map 5: Per-CPU Telemetry & Metrics Counters (lock-free, zero cross-core contention)
 #[map]
-static STATS_MAP: Array<PacketStats> = Array::<PacketStats>::with_max_entries(1, 0);
+static STATS_MAP: PerCpuArray<PacketStats> = PerCpuArray::<PacketStats>::with_max_entries(1, 0);
 
 /// Map 6: Layer-4 TCP SYN Rate Limiter (Mitigates SYN-flood backlog exhaustion)
 #[map]
