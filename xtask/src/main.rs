@@ -10,9 +10,6 @@ enum Command {
     BuildEbpf,
 }
 
-
-
-
 fn main() -> Result<()> {
     let Command::BuildEbpf = Command::parse();
 
@@ -37,6 +34,8 @@ fn main() -> Result<()> {
         anyhow::bail!("eBPF build failed with exit code: {}", status);
     }
 
-    println!("eBPF bytecode successfully generated at target/bpfel-unknown-none/release/xdp-guard-ebpf");
+    println!(
+        "eBPF bytecode successfully generated at target/bpfel-unknown-none/release/xdp-guard-ebpf"
+    );
     Ok(())
 }

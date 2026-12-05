@@ -1,7 +1,4 @@
 //! Threat intelligence synchronization engine for xdp-guard.
-//!
-//! Fetches dynamic threat feeds (Spamhaus DROP/EDROP, AbuseIPDB, custom endpoints)
-//! and atomically syncs them to kernel eBPF `BLOCKLIST_MAP` with TTL and CIDR expansion.
 
 use anyhow::{Context, Result};
 use colored::*;
@@ -20,18 +17,13 @@ use xdp_guard_common::RuleValue;
 #[cfg(target_os = "linux")]
 use aya::maps::{HashMap, Map, MapData};
 
-/// Source provider configuration for threat feeds
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreatFeedProvider {
-    /// Spamhaus DROP/EDROP text list
     SpamhausDrop,
-    /// AbuseIPDB blacklist
     AbuseIpDb { api_key: Option<String> },
-    /// Custom HTTP plain-text list
     CustomUrl(String),
 }
 
-/// Statistics from a sync run
 #[derive(Debug, Default, Clone)]
 pub struct SyncStats {
     pub total_parsed: usize,
@@ -40,8 +32,6 @@ pub struct SyncStats {
     pub errors: usize,
 }
 
-/// Parse Spamhaus DROP format:
-/// Example line: `198.51.100.0/24 ; SBL123456`
 pub fn parse_spamhaus_drop(content: &str) -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
 
@@ -66,7 +56,6 @@ pub fn parse_spamhaus_drop(content: &str) -> Vec<Ipv4Addr> {
     ips
 }
 
-/// Parse AbuseIPDB blacklist format (plaintext IP list or CSV)
 pub fn parse_abuseipdb_feed(content: &str) -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
 
@@ -76,7 +65,6 @@ pub fn parse_abuseipdb_feed(content: &str) -> Vec<Ipv4Addr> {
             continue;
         }
 
-        // Handles plain IP list or CSV where first column is IP
         let ip_str = trimmed.split([',', ';', '\t', ' ']).next().unwrap_or("");
         if let Ok(ip) = Ipv4Addr::from_str(ip_str) {
             ips.push(ip);
@@ -86,7 +74,6 @@ pub fn parse_abuseipdb_feed(content: &str) -> Vec<Ipv4Addr> {
     ips
 }
 
-/// Expand CIDR (bounded to /24 to prevent accidental memory exhaustion on huge ranges like /8)
 pub fn expand_cidr_v4(cidr: &str) -> Result<Vec<Ipv4Addr>> {
     let parts: Vec<&str> = cidr.split('/').collect();
     if parts.len() != 2 {
@@ -100,8 +87,6 @@ pub fn expand_cidr_v4(cidr: &str) -> Result<Vec<Ipv4Addr>> {
         anyhow::bail!("Prefix length > 32");
     }
 
-    // Safety guard: only expand subnets /24 to /32 directly into individual IP rules
-    // Larger subnets are safely clamped or base/network address dropped.
     if prefix_len < 24 {
         warn!(
             "Subnet {} has prefix /{} < /24; inserting network base address only to protect BPF map bounds",
@@ -122,7 +107,6 @@ pub fn expand_cidr_v4(cidr: &str) -> Result<Vec<Ipv4Addr>> {
     Ok(ips)
 }
 
-/// Minimal zero-dependency HTTP GET client over Tokio TCP stream
 pub async fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
     let stripped = url.strip_prefix("http://").unwrap_or(url);
     let (host_port, path) = match stripped.find('/') {
@@ -162,7 +146,6 @@ pub async fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
     }
 }
 
-/// Synchronize a set of IPs into the BPF BLOCKLIST_MAP
 pub fn sync_ips_to_bpf_map(map_path: &str, ips: &[Ipv4Addr], ttl_secs: u64) -> Result<usize> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
 
@@ -205,7 +188,6 @@ pub fn sync_ips_to_bpf_map(map_path: &str, ips: &[Ipv4Addr], ttl_secs: u64) -> R
     Ok(inserted_count)
 }
 
-/// Run an automated sync cycle across configured threat feeds
 pub async fn run_threat_sync_cycle(
     bpf_map_path: &str,
     providers: &[ThreatFeedProvider],
@@ -290,7 +272,6 @@ pub async fn run_threat_sync_cycle(
     Ok(stats)
 }
 
-/// Start long-running background synchronization daemon
 pub async fn run_sync_daemon(
     bpf_map_path: &str,
     providers: Vec<ThreatFeedProvider>,
@@ -354,7 +335,6 @@ mod tests {
         let ips = parse_spamhaus_drop(mock_drop);
         assert!(!ips.is_empty());
         assert!(ips.contains(&Ipv4Addr::new(198, 51, 100, 14)));
-        // /30 has 4 IPs: .0, .1, .2, .3
         assert!(ips.contains(&Ipv4Addr::new(203, 0, 113, 0)));
         assert!(ips.contains(&Ipv4Addr::new(203, 0, 113, 3)));
     }
@@ -376,12 +356,10 @@ mod tests {
 
     #[test]
     fn test_expand_cidr_v4_safety_clamp() {
-        // /16 is larger than /24, should return base address only to protect eBPF map memory
         let res = expand_cidr_v4("10.0.0.0/16").unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0], Ipv4Addr::new(10, 0, 0, 0));
 
-        // /30 expands to 4 addresses
         let res2 = expand_cidr_v4("192.168.1.0/30").unwrap();
         assert_eq!(res2.len(), 4);
     }
