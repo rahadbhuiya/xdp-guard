@@ -36,12 +36,6 @@ const ADMISSION_REFILL_RATE_NS: u64 = 500_000; // 2,000 new source admissions / 
 const TCP_SYN_BURST_CAPACITY: u64 = 64; // Max burst of new TCP connection attempts per IP
 const TCP_SYN_REFILL_RATE_NS: u64 = 10_000_000; // 1 token every 10ms (100 new connections/sec per IP)
 
-const IPV6_SUBNET_CAPACITY: u64 = 5000;
-const IPV6_SUBNET_REFILL_RATE_NS: u64 = 200_000;
-
-const IPV6_PER_IP_CAPACITY: u64 = 1000;
-const IPV6_PER_IP_REFILL_RATE_NS: u64 = 1_000_000;
-
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
 const PROTO_ICMPV6: u8 = 58; // ICMPv6 (RFC 4443)
@@ -156,22 +150,19 @@ fn emit_event(
     version: u8,
     len: u32,
 ) {
-    if let Some(mut entry) = EVENTS_RINGBUF.reserve::<SecurityEvent>(0) {
-        let ev = SecurityEvent {
-            timestamp_ns: now,
-            src_ip: src_ip_bytes,
-            dst_port,
-            src_port,
-            protocol: proto,
-            drop_reason: reason,
-            ip_version: version,
-            _pad: 0,
-            packet_len: len,
-            _reserved: 0,
-        };
-        entry.write(ev);
-        entry.submit(0);
-    }
+    let ev = SecurityEvent {
+        timestamp_ns: now,
+        src_ip: src_ip_bytes,
+        dst_port,
+        src_port,
+        protocol: proto,
+        drop_reason: reason,
+        ip_version: version,
+        _pad: 0,
+        packet_len: len,
+        _reserved: 0,
+    };
+    let _ = EVENTS_RINGBUF.output(&ev, 0);
 }
 
 #[inline(always)]
@@ -322,6 +313,7 @@ pub fn xdp_guard_filter(ctx: XdpContext) -> u32 {
     }
 }
 
+#[inline(always)]
 fn try_xdp_guard(ctx: &XdpContext) -> Result<u32, ()> {
     let packet_len = (ctx.data_end() - ctx.data()) as u64;
 
