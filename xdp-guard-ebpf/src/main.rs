@@ -190,12 +190,17 @@ fn try_consume_token(
         state.last_update_ns = now_ns;
     }
 
+    let safe_refill = if refill_rate_ns == 0 {
+        1
+    } else {
+        refill_rate_ns
+    };
     let elapsed_ns = now_ns.saturating_sub(state.last_update_ns);
-    let new_tokens = elapsed_ns / refill_rate_ns;
+    let new_tokens = elapsed_ns / safe_refill;
 
     if new_tokens > 0 {
         state.tokens = (state.tokens + new_tokens).min(capacity);
-        state.last_update_ns += new_tokens * refill_rate_ns;
+        state.last_update_ns += new_tokens * safe_refill;
     }
 
     if state.tokens > 0 {
