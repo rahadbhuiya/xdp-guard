@@ -162,7 +162,7 @@ fn emit_event(
         packet_len: len,
         _reserved: 0,
     };
-    let _ = EVENTS_RINGBUF.output(&ev, 0);
+    let _ = EVENTS_RINGBUF.output::<SecurityEvent>(&ev, 0);
 }
 
 #[inline(always)]
