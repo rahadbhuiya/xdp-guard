@@ -25,7 +25,7 @@ use xdp_guard_common::{
 
 const PER_IP_CAPACITY: u64 = 1000; // Maximum burst tokens per IP
 const PER_IP_REFILL_RATE_NS: u64 = 1_000_000; // 1 token every 1ms (1,000 pkts/sec limit)
-const INITIAL_BURST_TOKENS: u64 = 10; // Conservative initial allowance on new IP insert
+const INITIAL_BURST_TOKENS: u64 = 64; // Initial burst allowance for TCP/TLS handshakes
 
 const SUBNET_CAPACITY: u64 = 5000; // Maximum burst tokens per /24 prefix
 const SUBNET_REFILL_RATE_NS: u64 = 200_000; // 1 token every 200us (5,000 pkts/sec per /24)
@@ -137,6 +137,12 @@ fn get_rate_limits() -> (u64, u64, u64, u64) {
         SUBNET_CAPACITY,
         SUBNET_REFILL_RATE_NS,
     )
+}
+
+#[inline(always)]
+fn ipv4_to_event_bytes(src_ip: u32) -> [u8; 16] {
+    let b = src_ip.to_be_bytes();
+    [b[0], b[1], b[2], b[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
 #[inline(always)]
@@ -361,23 +367,35 @@ fn try_xdp_guard(ctx: &XdpContext) -> Result<u32, ()> {
         return Ok(xdp_action::XDP_PASS);
     }
 
+    let now_ns = unsafe { bpf_ktime_get_ns() };
+    let ip_bytes = ipv4_to_event_bytes(src_ip);
+
     if unsafe {
         BLOCKLIST_MAP.get(&src_ip).is_some() || CIDR_BLOCKLIST_V4.get(&lpm_v4_key).is_some()
     } {
+        emit_event(now_ns, ip_bytes, 0, 0, 0, drop_reasons::BLOCKLIST, 4, packet_len as u32);
         record_metric(false, packet_len);
         return Ok(xdp_action::XDP_DROP);
     }
 
-    let now_ns = unsafe { bpf_ktime_get_ns() };
+    let (per_ip_cap, per_ip_refill, subnet_cap, subnet_refill) = get_rate_limits();
 
     let ip_proto = unsafe { core::ptr::addr_of!((*ip_hdr_ptr).proto).read_unaligned() };
     let ihl = unsafe { (*ip_hdr_ptr).ihl() } as usize;
     let l4_offset = l3_offset + (ihl * 4);
+    let mut is_established_tcp_ack = false;
 
     if ip_proto == IpProto::Tcp {
         if let Some(tcp_ptr) = ptr_at::<TcpHdr>(ctx, l4_offset) {
             let syn = unsafe { (*tcp_ptr).syn() };
             let ack = unsafe { (*tcp_ptr).ack() };
+            let fin = unsafe { (*tcp_ptr).fin() };
+            let rst = unsafe { (*tcp_ptr).rst() };
+            let src_port = u16::from_be(unsafe { core::ptr::addr_of!((*tcp_ptr).source).read_unaligned() });
+            let dst_port = u16::from_be(unsafe { core::ptr::addr_of!((*tcp_ptr).dest).read_unaligned() });
+            if syn == 0 && ack != 0 && fin == 0 && rst == 0 {
+                is_established_tcp_ack = true;
+            }
             if syn != 0 && ack == 0 {
                 let syn_state = TCP_SYN_RATE_LIMIT_MAP.get_ptr_mut(&src_ip);
                 let syn_allowed = match syn_state {
@@ -399,6 +417,16 @@ fn try_xdp_guard(ctx: &XdpContext) -> Result<u32, ()> {
                     }
                 };
                 if !syn_allowed {
+                    emit_event(
+                        now_ns,
+                        ip_bytes,
+                        src_port,
+                        dst_port,
+                        PROTO_TCP,
+                        drop_reasons::TCP_SYN_FLOOD,
+                        4,
+                        packet_len as u32,
+                    );
                     record_tcp_syn(true);
                     record_metric(false, packet_len);
                     return Ok(xdp_action::XDP_DROP);
@@ -410,15 +438,22 @@ fn try_xdp_guard(ctx: &XdpContext) -> Result<u32, ()> {
 
     if ip_proto == IpProto::Udp {
         if let Some(udp_ptr) = ptr_at::<UdpHdr>(ctx, l4_offset) {
-            let src_port_raw = unsafe { core::ptr::addr_of!((*udp_ptr).source).read_unaligned() };
-            let src_port = u16::from_be(src_port_raw);
-            if (src_port == 53
-                || src_port == 123
-                || src_port == 1900
-                || src_port == 11211
-                || src_port == 389)
-                && packet_len > 512
-            {
+            let src_port = u16::from_be(unsafe { core::ptr::addr_of!((*udp_ptr).source).read_unaligned() });
+            let dst_port = u16::from_be(unsafe { core::ptr::addr_of!((*udp_ptr).dest).read_unaligned() });
+            let is_amplified = (src_port == 53 && packet_len > 1232)
+                || ((src_port == 123 || src_port == 1900 || src_port == 11211 || src_port == 389)
+                    && packet_len > 512);
+            if is_amplified {
+                emit_event(
+                    now_ns,
+                    ip_bytes,
+                    src_port,
+                    dst_port,
+                    PROTO_UDP,
+                    drop_reasons::UDP_REFLECTION,
+                    4,
+                    packet_len as u32,
+                );
                 record_udp_reflection_drop();
                 record_metric(false, packet_len);
                 return Ok(xdp_action::XDP_DROP);
@@ -426,20 +461,64 @@ fn try_xdp_guard(ctx: &XdpContext) -> Result<u32, ()> {
         }
     }
 
+    // Do not throttle established TCP ACK/data flow after handshake
+    if is_established_tcp_ack {
+        record_metric(true, packet_len);
+        return Ok(xdp_action::XDP_PASS);
+    }
+
+    // Enforce /24 subnet bucket on every packet (not only on new-IP admission)
+    let subnet_prefix = src_ip & 0xFFFF_FF00;
+    let subnet_state = SUBNET_RATE_LIMIT_MAP.get_ptr_mut(&subnet_prefix);
+    match subnet_state {
+        Some(subnet_ptr) => {
+            let allowed = unsafe {
+                try_consume_token(&mut *subnet_ptr, subnet_cap, subnet_refill, now_ns)
+            };
+            if !allowed {
+                emit_event(
+                    now_ns,
+                    ip_bytes,
+                    0,
+                    0,
+                    0,
+                    drop_reasons::SUBNET_RATE_LIMIT,
+                    4,
+                    packet_len as u32,
+                );
+                record_subnet_drop();
+                record_metric(false, packet_len);
+                return Ok(xdp_action::XDP_DROP);
+            }
+        }
+        None => {
+            let initial_subnet_state = RateLimitState {
+                tokens: subnet_cap.saturating_sub(1),
+                last_update_ns: now_ns,
+            };
+            let _ = SUBNET_RATE_LIMIT_MAP.insert(&subnet_prefix, &initial_subnet_state, 0);
+        }
+    }
+
     let state = RATE_LIMIT_MAP.get_ptr_mut(&src_ip);
     if let Some(state_ptr) = state {
         let allowed = unsafe {
-            try_consume_token(
-                &mut *state_ptr,
-                PER_IP_CAPACITY,
-                PER_IP_REFILL_RATE_NS,
-                now_ns,
-            )
+            try_consume_token(&mut *state_ptr, per_ip_cap, per_ip_refill, now_ns)
         };
         if allowed {
             record_metric(true, packet_len);
             return Ok(xdp_action::XDP_PASS);
         } else {
+            emit_event(
+                now_ns,
+                ip_bytes,
+                0,
+                0,
+                0,
+                drop_reasons::PER_IP_RATE_LIMIT,
+                4,
+                packet_len as u32,
+            );
             record_metric(false, packet_len);
             return Ok(xdp_action::XDP_DROP);
         }
@@ -463,37 +542,19 @@ fn try_xdp_guard(ctx: &XdpContext) -> Result<u32, ()> {
     };
 
     if !admitted {
+        emit_event(
+            now_ns,
+            ip_bytes,
+            0,
+            0,
+            0,
+            drop_reasons::ADMISSION_EXHAUSTION,
+            4,
+            packet_len as u32,
+        );
         record_admission_drop();
         record_metric(false, packet_len);
         return Ok(xdp_action::XDP_DROP);
-    }
-
-    let subnet_prefix = src_ip & 0xFFFF_FF00;
-    let subnet_state = SUBNET_RATE_LIMIT_MAP.get_ptr_mut(&subnet_prefix);
-
-    match subnet_state {
-        Some(subnet_ptr) => {
-            let allowed = unsafe {
-                try_consume_token(
-                    &mut *subnet_ptr,
-                    SUBNET_CAPACITY,
-                    SUBNET_REFILL_RATE_NS,
-                    now_ns,
-                )
-            };
-            if !allowed {
-                record_subnet_drop();
-                record_metric(false, packet_len);
-                return Ok(xdp_action::XDP_DROP);
-            }
-        }
-        None => {
-            let initial_subnet_state = RateLimitState {
-                tokens: SUBNET_CAPACITY.saturating_sub(1),
-                last_update_ns: now_ns,
-            };
-            let _ = SUBNET_RATE_LIMIT_MAP.insert(&subnet_prefix, &initial_subnet_state, 0);
-        }
     }
 
     let initial_state = RateLimitState {
@@ -539,15 +600,71 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
         return Ok(xdp_action::XDP_PASS);
     }
 
+    let now_ns = unsafe { bpf_ktime_get_ns() };
+
     if unsafe {
         IPV6_BLOCKLIST_MAP.get(&src_addr).is_some() || CIDR_BLOCKLIST_V6.get(&lpm_v6_key).is_some()
     } {
+        emit_event(now_ns, src_addr, 0, 0, 0, drop_reasons::BLOCKLIST, 6, packet_len as u32);
         record_ipv6_blocklist_drop();
         record_metric(false, packet_len);
         return Ok(xdp_action::XDP_DROP);
     }
 
-    let now_ns = unsafe { bpf_ktime_get_ns() };
+    let (per_ip_cap, per_ip_refill, subnet_cap, subnet_refill) = get_rate_limits();
+    let mut is_established_tcp_ack = false;
+
+    if next_hdr == PROTO_TCP {
+        if let Some(tcp_ptr) = ptr_at::<TcpHdr>(ctx, l4_offset) {
+            let syn = unsafe { (*tcp_ptr).syn() };
+            let ack = unsafe { (*tcp_ptr).ack() };
+            let fin = unsafe { (*tcp_ptr).fin() };
+            let rst = unsafe { (*tcp_ptr).rst() };
+            let src_port = u16::from_be(unsafe { core::ptr::addr_of!((*tcp_ptr).source).read_unaligned() });
+            let dst_port = u16::from_be(unsafe { core::ptr::addr_of!((*tcp_ptr).dest).read_unaligned() });
+            if syn == 0 && ack != 0 && fin == 0 && rst == 0 {
+                is_established_tcp_ack = true;
+            }
+            if syn != 0 && ack == 0 {
+                let v6_syn_key = u32::from_be_bytes([src_addr[12], src_addr[13], src_addr[14], src_addr[15]]);
+                let syn_state = TCP_SYN_RATE_LIMIT_MAP.get_ptr_mut(&v6_syn_key);
+                let syn_allowed = match syn_state {
+                    Some(ptr) => unsafe {
+                        try_consume_token(
+                            &mut *ptr,
+                            TCP_SYN_BURST_CAPACITY,
+                            TCP_SYN_REFILL_RATE_NS,
+                            now_ns,
+                        )
+                    },
+                    None => {
+                        let initial = RateLimitState {
+                            tokens: TCP_SYN_BURST_CAPACITY.saturating_sub(1),
+                            last_update_ns: now_ns,
+                        };
+                        let _ = TCP_SYN_RATE_LIMIT_MAP.insert(&v6_syn_key, &initial, 0);
+                        true
+                    }
+                };
+                if !syn_allowed {
+                    emit_event(
+                        now_ns,
+                        src_addr,
+                        src_port,
+                        dst_port,
+                        PROTO_TCP,
+                        drop_reasons::TCP_SYN_FLOOD,
+                        6,
+                        packet_len as u32,
+                    );
+                    record_tcp_syn(true);
+                    record_metric(false, packet_len);
+                    return Ok(xdp_action::XDP_DROP);
+                }
+                record_tcp_syn(false);
+            }
+        }
+    }
 
     if next_hdr == PROTO_ICMPV6 {
         if let Some(icmp_type_ptr) = ptr_at::<u8>(ctx, l4_offset) {
@@ -556,21 +673,26 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
                 let state = IPV6_RATE_LIMIT_MAP.get_ptr_mut(&src_addr);
                 if let Some(state_ptr) = state {
                     let allowed = unsafe {
-                        try_consume_token(
-                            &mut *state_ptr,
-                            IPV6_PER_IP_CAPACITY,
-                            IPV6_PER_IP_REFILL_RATE_NS,
-                            now_ns,
-                        )
+                        try_consume_token(&mut *state_ptr, per_ip_cap, per_ip_refill, now_ns)
                     };
                     if !allowed {
+                        emit_event(
+                            now_ns,
+                            src_addr,
+                            0,
+                            0,
+                            PROTO_ICMPV6,
+                            drop_reasons::IPV6_ICMPV6_FLOOD,
+                            6,
+                            packet_len as u32,
+                        );
                         record_icmpv6_flood_drop();
                         record_metric(false, packet_len);
                         return Ok(xdp_action::XDP_DROP);
                     }
                 } else {
                     let initial = RateLimitState {
-                        tokens: IPV6_PER_IP_CAPACITY.saturating_sub(1),
+                        tokens: per_ip_cap.saturating_sub(1),
                         last_update_ns: now_ns,
                     };
                     let _ = IPV6_RATE_LIMIT_MAP.insert(&src_addr, &initial, 0);
@@ -583,20 +705,32 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
 
     if next_hdr == PROTO_UDP {
         if let Some(udp_ptr) = ptr_at::<UdpHdr>(ctx, l4_offset) {
-            let src_port_raw = unsafe { core::ptr::addr_of!((*udp_ptr).source).read_unaligned() };
-            let src_port = u16::from_be(src_port_raw);
-            if (src_port == 53
-                || src_port == 123
-                || src_port == 1900
-                || src_port == 11211
-                || src_port == 389)
-                && packet_len > 512
-            {
+            let src_port = u16::from_be(unsafe { core::ptr::addr_of!((*udp_ptr).source).read_unaligned() });
+            let dst_port = u16::from_be(unsafe { core::ptr::addr_of!((*udp_ptr).dest).read_unaligned() });
+            let is_amplified = (src_port == 53 && packet_len > 1232)
+                || ((src_port == 123 || src_port == 1900 || src_port == 11211 || src_port == 389)
+                    && packet_len > 512);
+            if is_amplified {
+                emit_event(
+                    now_ns,
+                    src_addr,
+                    src_port,
+                    dst_port,
+                    PROTO_UDP,
+                    drop_reasons::UDP_REFLECTION,
+                    6,
+                    packet_len as u32,
+                );
                 record_udp_reflection_drop();
                 record_metric(false, packet_len);
                 return Ok(xdp_action::XDP_DROP);
             }
         }
+    }
+
+    if is_established_tcp_ack {
+        record_metric(true, packet_len);
+        return Ok(xdp_action::XDP_PASS);
     }
 
     let subnet64: [u8; 8] = [
@@ -614,14 +748,19 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
     match subnet_state {
         Some(subnet_ptr) => {
             let allowed = unsafe {
-                try_consume_token(
-                    &mut *subnet_ptr,
-                    IPV6_SUBNET_CAPACITY,
-                    IPV6_SUBNET_REFILL_RATE_NS,
-                    now_ns,
-                )
+                try_consume_token(&mut *subnet_ptr, subnet_cap, subnet_refill, now_ns)
             };
             if !allowed {
+                emit_event(
+                    now_ns,
+                    src_addr,
+                    0,
+                    0,
+                    next_hdr,
+                    drop_reasons::SUBNET_RATE_LIMIT,
+                    6,
+                    packet_len as u32,
+                );
                 record_ipv6_subnet_drop();
                 record_metric(false, packet_len);
                 return Ok(xdp_action::XDP_DROP);
@@ -629,7 +768,7 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
         }
         None => {
             let initial = RateLimitState {
-                tokens: IPV6_SUBNET_CAPACITY.saturating_sub(1),
+                tokens: subnet_cap.saturating_sub(1),
                 last_update_ns: now_ns,
             };
             let _ = IPV6_SUBNET_RATE_LIMIT_MAP.insert(&subnet64, &initial, 0);
@@ -639,17 +778,22 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
     let per_ip_state = IPV6_RATE_LIMIT_MAP.get_ptr_mut(&src_addr);
     if let Some(state_ptr) = per_ip_state {
         let allowed = unsafe {
-            try_consume_token(
-                &mut *state_ptr,
-                IPV6_PER_IP_CAPACITY,
-                IPV6_PER_IP_REFILL_RATE_NS,
-                now_ns,
-            )
+            try_consume_token(&mut *state_ptr, per_ip_cap, per_ip_refill, now_ns)
         };
         if allowed {
             record_metric(true, packet_len);
             return Ok(xdp_action::XDP_PASS);
         } else {
+            emit_event(
+                now_ns,
+                src_addr,
+                0,
+                0,
+                next_hdr,
+                drop_reasons::PER_IP_RATE_LIMIT,
+                6,
+                packet_len as u32,
+            );
             record_ipv6_per_ip_drop();
             record_metric(false, packet_len);
             return Ok(xdp_action::XDP_DROP);

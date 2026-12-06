@@ -30,7 +30,7 @@ spec:
           effect: NoExecute
       containers:
         - name: xdp-guard
-          image: ghcr.io/rahadbhuiya/xdp-guard:v0.3.0
+          image: ghcr.io/rahadbhuiya/xdp-guard:v0.4.3
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -57,12 +57,12 @@ spec:
             - name: XDP_MODE
               value: "skb"
           securityContext:
-            privileged: true
+            privileged: false
             capabilities:
               add:
                 - NET_ADMIN
-                - SYS_ADMIN
                 - BPF
+                - PERFMON
           ports:
             - name: metrics
               containerPort: 9184
