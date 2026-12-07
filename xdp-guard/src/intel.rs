@@ -695,9 +695,9 @@ eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0
 eth0\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
 ";
         let gws = parse_proc_net_route_gateways(route);
-        assert_eq!(
-            gws,
-            vec![IpAddr::V4(Ipv4Addr::from(0x0100000Au32.to_ne_bytes()))]
-        );
+        #[cfg(target_endian = "little")]
+        assert_eq!(gws, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+        #[cfg(target_endian = "big")]
+        assert_eq!(gws, vec![IpAddr::V4(Ipv4Addr::new(1, 0, 0, 10))]);
     }
 }

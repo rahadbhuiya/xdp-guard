@@ -16,6 +16,9 @@ A high-performance, line-rate Linux kernel firewall and per-IP rate limiter buil
 # Prebuilt release (includes embedded eBPF ELF + SHA-256 verification)
 curl -sSf https://raw.githubusercontent.com/rahadbhuiya/xdp-guard/main/install.sh | sudo sh
 
+# Optional: verify GitHub build provenance attestation on a downloaded tarball
+gh attestation verify xdp-guard-x86_64-unknown-linux-gnu.tar.gz --repo rahadbhuiya/xdp-guard
+
 # Or build from source (embeds compiled eBPF ELF into the binary)
 git clone https://github.com/rahadbhuiya/xdp-guard.git && cd xdp-guard
 cargo xtask build-ebpf && cargo build --release --locked

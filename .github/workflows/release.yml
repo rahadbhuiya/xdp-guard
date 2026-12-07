@@ -1,27 +1,35 @@
 name: Release
 
+# Tag push (v*)        -> verify, build, smoke-test, attest, publish GitHub release.
+# workflow_dispatch     -> dry run: same pipeline without publishing; uploads tarball artifact.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   verify:
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
   release-linux-x86_64:
-    name: Build & Publish Linux x86_64 Release
+    name: Build & ${{ github.event_name == 'push' && 'Publish' || 'Dry-run' }} Linux x86_64 Release
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
       - name: Verify Tag Matches Cargo Version
+        if: github.event_name == 'push'
         run: |
           PKG_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
           if [ "v${PKG_VER}" != "${GITHUB_REF_NAME}" ]; then
@@ -57,6 +65,21 @@ jobs:
           tar -C dist -czf xdp-guard-x86_64-unknown-linux-gnu.tar.gz xdp-guard
           sha256sum xdp-guard-x86_64-unknown-linux-gnu.tar.gz > xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
 
+      - name: Smoke-test the packaged binary (embedded ELF + kernel verifier)
+        run: |
+          set -x
+          SMOKE_DIR="$(mktemp -d)"
+          cp xdp-guard-x86_64-unknown-linux-gnu.tar.gz xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256 "$SMOKE_DIR/"
+          cd "$SMOKE_DIR"
+          sha256sum -c xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
+          tar -xzf xdp-guard-x86_64-unknown-linux-gnu.tar.gz
+          ./xdp-guard --version
+          sudo timeout 8 ./xdp-guard attach --iface lo --mode skb --monitor-only > smoke.log 2>&1 || true
+          cat smoke.log
+          sudo rm -rf /sys/fs/bpf/xdp_guard || true
+          grep -F "Loading embedded eBPF bytecode" smoke.log
+          grep -F "Attached XDP program to interface: lo" smoke.log
+
       - name: Generate Build Provenance Attestation
         uses: actions/attest-build-provenance@v2
         with:
@@ -64,7 +87,18 @@ jobs:
             xdp-guard-x86_64-unknown-linux-gnu.tar.gz
             xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
 
+      - name: Upload dry-run artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xdp-guard-dry-run
+          retention-days: 7
+          path: |
+            xdp-guard-x86_64-unknown-linux-gnu.tar.gz
+            xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
+
       - name: Upload to GitHub Release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           files: |
