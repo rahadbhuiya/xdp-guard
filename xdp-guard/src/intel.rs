@@ -322,7 +322,7 @@ pub fn expand_cidr_v4(cidr: &str) -> Result<Vec<Ipv4Addr>> {
 pub async fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("xdp-guard-threat-sync/0.4.3")
+        .user_agent("xdp-guard-threat-sync/0.4.4")
         .build()
         .context("Failed to build HTTP/TLS client")?;
 

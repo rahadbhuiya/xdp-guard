@@ -30,7 +30,7 @@ spec:
           effect: NoExecute
       containers:
         - name: xdp-guard
-          image: ghcr.io/rahadbhuiya/xdp-guard:v0.4.3
+          image: ghcr.io/rahadbhuiya/xdp-guard:v0.4.4
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
