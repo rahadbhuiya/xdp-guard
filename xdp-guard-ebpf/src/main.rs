@@ -232,10 +232,29 @@ fn try_consume_token(
 }
 
 #[inline(always)]
+fn admit_new_source(now_ns: u64) -> bool {
+    let admission_ptr = match ADMISSION_MAP.get_ptr_mut(0) {
+        Some(ptr) => ptr,
+        None => return false,
+    };
+    unsafe {
+        try_consume_token(
+            &mut *admission_ptr,
+            ADMISSION_CAPACITY,
+            ADMISSION_REFILL_RATE_NS,
+            now_ns,
+        )
+    }
+}
+
+#[inline(always)]
 fn ack_allowed_v4(src_ip: u32, now_ns: u64) -> bool {
     match ACK_RATE_LIMIT_MAP_V4.get_ptr_mut(&src_ip) {
         Some(ptr) => unsafe { try_consume_token(&mut *ptr, ACK_CAPACITY, ACK_REFILL_RATE_NS, now_ns) },
         None => {
+            if !admit_new_source(now_ns) {
+                return false;
+            }
             let init = RateLimitState {
                 tokens: ACK_CAPACITY.saturating_sub(1),
                 last_update_ns: now_ns,
@@ -251,6 +270,9 @@ fn ack_allowed_v6(src_addr: &[u8; 16], now_ns: u64) -> bool {
     match ACK_RATE_LIMIT_MAP_V6.get_ptr_mut(src_addr) {
         Some(ptr) => unsafe { try_consume_token(&mut *ptr, ACK_CAPACITY, ACK_REFILL_RATE_NS, now_ns) },
         None => {
+            if !admit_new_source(now_ns) {
+                return false;
+            }
             let init = RateLimitState {
                 tokens: ACK_CAPACITY.saturating_sub(1),
                 last_update_ns: now_ns,
@@ -414,13 +436,11 @@ pub fn xdp_guard_filter(ctx: XdpContext) -> u32 {
 fn try_xdp_guard(ctx: &XdpContext) -> Result<u32, ()> {
     let packet_len = (ctx.data_end() - ctx.data()) as u64;
 
-    let eth_hdr_ptr = match ptr_at::<EthHdr>(ctx, 0) {
+    let eth_type_ptr = match ptr_at::<u16>(ctx, 12) {
         Some(ptr) => ptr,
         None => return Ok(xdp_action::XDP_PASS),
     };
-
-    let ether_type_raw = unsafe { core::ptr::addr_of!((*eth_hdr_ptr).ether_type).read_unaligned() };
-    let mut ether_type_val = ether_type_raw as u16;
+    let mut ether_type_val = unsafe { core::ptr::read_unaligned(eth_type_ptr) };
     let mut l3_offset = EthHdr::LEN;
 
     // Support up to 2 VLAN tags (802.1Q / 802.1ad QinQ) keeping wire (big-endian) order
@@ -707,9 +727,44 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
         Some(ptr) => ptr,
         None => return Ok(xdp_action::XDP_PASS),
     };
-    let next_hdr: u8 = unsafe { core::ptr::read_unaligned(next_hdr_ptr) };
+    let mut next_hdr: u8 = unsafe { core::ptr::read_unaligned(next_hdr_ptr) };
+    let mut l4_offset = l3_offset + Ipv6Hdr::LEN;
+    let mut is_v6_fragment = false;
+    let mut is_v6_nonfirst_fragment = false;
 
-    let l4_offset = l3_offset + Ipv6Hdr::LEN;
+    // Bounded walk of up to 4 IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60)
+    for _ in 0..4 {
+        if next_hdr == 0 || next_hdr == 43 || next_hdr == 60 {
+            let ext_next = match ptr_at::<u8>(ctx, l4_offset) {
+                Some(p) => unsafe { core::ptr::read_unaligned(p) },
+                None => return Ok(xdp_action::XDP_PASS),
+            };
+            let ext_len = match ptr_at::<u8>(ctx, l4_offset + 1) {
+                Some(p) => unsafe { core::ptr::read_unaligned(p) } as usize,
+                None => return Ok(xdp_action::XDP_PASS),
+            };
+            next_hdr = ext_next;
+            l4_offset += (ext_len + 1) * 8;
+        } else if next_hdr == 44 {
+            let ext_next = match ptr_at::<u8>(ctx, l4_offset) {
+                Some(p) => unsafe { core::ptr::read_unaligned(p) },
+                None => return Ok(xdp_action::XDP_PASS),
+            };
+            let frag_off_be = match ptr_at::<u16>(ctx, l4_offset + 2) {
+                Some(p) => unsafe { core::ptr::read_unaligned(p) },
+                None => return Ok(xdp_action::XDP_PASS),
+            };
+            let frag_field = u16::from_be(frag_off_be);
+            is_v6_fragment = true;
+            if (frag_field & 0xFFF8) != 0 {
+                is_v6_nonfirst_fragment = true;
+            }
+            next_hdr = ext_next;
+            l4_offset += 8;
+        } else {
+            break;
+        }
+    }
 
     let lpm_v6_key = LpmKey::new(128, src_addr);
     if unsafe {
@@ -733,7 +788,7 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
     let (per_ip_cap, per_ip_refill, subnet_cap, subnet_refill) = get_rate_limits();
     let mut is_established_tcp_ack = false;
 
-    if next_hdr == PROTO_TCP {
+    if next_hdr == PROTO_TCP && !is_v6_fragment {
         if let Some(tcp_ptr) = ptr_at::<TcpHdr>(ctx, l4_offset) {
             let syn = unsafe { (*tcp_ptr).syn() };
             let ack = unsafe { (*tcp_ptr).ack() };
@@ -813,6 +868,21 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
                         return Ok(xdp_action::XDP_DROP);
                     }
                 } else {
+                    if !admit_new_source(now_ns) {
+                        emit_event(
+                            now_ns,
+                            src_addr,
+                            0,
+                            0,
+                            PROTO_ICMPV6,
+                            drop_reasons::ADMISSION_EXHAUSTION,
+                            6,
+                            packet_len as u32,
+                        );
+                        record_admission_drop();
+                        record_metric(false, packet_len);
+                        return Ok(xdp_action::XDP_DROP);
+                    }
                     let initial = RateLimitState {
                         tokens: per_ip_cap.saturating_sub(1),
                         last_update_ns: now_ns,
@@ -825,7 +895,7 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
         }
     }
 
-    if next_hdr == PROTO_UDP {
+    if next_hdr == PROTO_UDP && !is_v6_nonfirst_fragment {
         if let Some(udp_ptr) = ptr_at::<UdpHdr>(ctx, l4_offset) {
             let src_port = u16::from_be(unsafe { core::ptr::addr_of!((*udp_ptr).source).read_unaligned() });
             let dst_port = u16::from_be(unsafe { core::ptr::addr_of!((*udp_ptr).dest).read_unaligned() });
@@ -918,6 +988,22 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
             record_metric(false, packet_len);
             return Ok(xdp_action::XDP_DROP);
         }
+    }
+
+    if !admit_new_source(now_ns) {
+        emit_event(
+            now_ns,
+            src_addr,
+            0,
+            0,
+            next_hdr,
+            drop_reasons::ADMISSION_EXHAUSTION,
+            6,
+            packet_len as u32,
+        );
+        record_admission_drop();
+        record_metric(false, packet_len);
+        return Ok(xdp_action::XDP_DROP);
     }
 
     if !subnet_allowed_v6(&subnet64, subnet_cap, subnet_refill, now_ns) {

@@ -272,9 +272,10 @@ async fn main() -> Result<()> {
                             } else if let Err(skb_err) =
                                 program.attach(single_iface, XdpFlags::SKB_MODE)
                             {
-                                eprintln!(
-                                    "[!] Error attaching to {} in SKB fallback: {}",
-                                    single_iface, skb_err
+                                anyhow::bail!(
+                                    "Failed attaching to {} in SKB fallback: {}",
+                                    single_iface,
+                                    skb_err
                                 );
                             } else {
                                 println!(
@@ -289,9 +290,10 @@ async fn main() -> Result<()> {
                                 single_iface, e
                             );
                             if let Err(skb_err) = program.attach(single_iface, XdpFlags::SKB_MODE) {
-                                eprintln!(
-                                    "[!] Error attaching to {} in SKB fallback: {}",
-                                    single_iface, skb_err
+                                anyhow::bail!(
+                                    "Failed attaching to {} in SKB fallback: {}",
+                                    single_iface,
+                                    skb_err
                                 );
                             } else {
                                 println!(
@@ -300,7 +302,7 @@ async fn main() -> Result<()> {
                                 );
                             }
                         }
-                        Err(e) => eprintln!("[!] Error attaching to {}: {}", single_iface, e),
+                        Err(e) => anyhow::bail!("Failed attaching to {}: {}", single_iface, e),
                     }
                 }
 
@@ -1174,7 +1176,15 @@ async fn run_adaptive_tuner(
             return Ok(());
         }
 
-        let mut last_total_packets = 0u64;
+        let mut last_total_packets = if let Ok(md) = MapData::from_pin(&stats_path) {
+            PerCpuArray::<MapData, PacketStats>::try_from(Map::PerCpuArray(md))
+                .ok()
+                .and_then(|arr| aggregate_per_cpu_stats(&arr))
+                .map(|s| s.passed_packets + s.dropped_packets)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut last_check = std::time::Instant::now();
 
         loop {
