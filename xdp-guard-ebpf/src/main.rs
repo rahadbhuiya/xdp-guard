@@ -860,8 +860,9 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
     }
 
     if next_hdr == PROTO_ICMPV6 {
-        if let Some(icmp_type_ptr) = ptr_at::<u8>(ctx, l4_offset) {
-            let icmp_type = unsafe { core::ptr::read_unaligned(icmp_type_ptr) };
+        // Read 4-byte ICMPv6 header so LLVM emits `ptr + 4 > pkt_end` for the BPF verifier.
+        if let Some(icmp_hdr_ptr) = ptr_at::<[u8; 4]>(ctx, l4_offset) {
+            let icmp_type = unsafe { core::ptr::read_unaligned(icmp_hdr_ptr) }[0];
             if icmp_type == ICMPV6_TYPE_ECHO_REQUEST {
                 let state = IPV6_RATE_LIMIT_MAP.get_ptr_mut(&src_addr);
                 if let Some(state_ptr) = state {
