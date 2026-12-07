@@ -5,7 +5,7 @@ use colored::*;
 use log::{error, info, warn};
 use std::{
     collections::HashSet,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,7 +13,83 @@ use std::{
 use xdp_guard_common::RuleValue;
 
 #[cfg(target_os = "linux")]
-use aya::maps::{HashMap, Map, MapData};
+use aya::maps::{
+    lpm_trie::{Key as LpmKey, LpmTrie},
+    HashMap, Map, MapData,
+};
+
+const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeedEntry {
+    V4Host(Ipv4Addr),
+    V4Cidr(Ipv4Addr, u8),
+    V6Host(Ipv6Addr),
+    V6Cidr(Ipv6Addr, u8),
+}
+
+fn mask_v4(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    if prefix == 0 {
+        return Ipv4Addr::UNSPECIFIED;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    Ipv4Addr::from(u32::from(ip) & mask)
+}
+
+fn mask_v6(ip: Ipv6Addr, prefix: u8) -> Ipv6Addr {
+    if prefix == 0 {
+        return Ipv6Addr::UNSPECIFIED;
+    }
+    let mask = u128::MAX << (128 - prefix);
+    Ipv6Addr::from(u128::from(ip) & mask)
+}
+
+/// Parse plain IPs and CIDRs (IPv4 and IPv6) from threat feed text without expanding large prefixes.
+pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let token = trimmed
+            .split([',', ';', '\t', ' '])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((addr_str, prefix_str)) = token.split_once('/') {
+            let Ok(prefix) = prefix_str.parse::<u8>() else {
+                continue;
+            };
+            match IpAddr::from_str(addr_str.trim()) {
+                Ok(IpAddr::V4(v4)) if prefix <= 32 => {
+                    if prefix == 32 {
+                        entries.push(FeedEntry::V4Host(v4));
+                    } else {
+                        entries.push(FeedEntry::V4Cidr(mask_v4(v4, prefix), prefix));
+                    }
+                }
+                Ok(IpAddr::V6(v6)) if prefix <= 128 => {
+                    if prefix == 128 {
+                        entries.push(FeedEntry::V6Host(v6));
+                    } else {
+                        entries.push(FeedEntry::V6Cidr(mask_v6(v6, prefix), prefix));
+                    }
+                }
+                _ => {}
+            }
+        } else if let Ok(addr) = IpAddr::from_str(token) {
+            match addr {
+                IpAddr::V4(v4) => entries.push(FeedEntry::V4Host(v4)),
+                IpAddr::V6(v6) => entries.push(FeedEntry::V6Host(v6)),
+            }
+        }
+    }
+    entries
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreatFeedProvider {
@@ -117,7 +193,7 @@ pub async fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
         req = req.header(*k, *v);
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .with_context(|| format!("Failed to fetch threat feed from {}", url))?;
@@ -125,7 +201,127 @@ pub async fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
     if !status.is_success() {
         anyhow::bail!("Threat feed {} returned HTTP {}", url, status);
     }
-    resp.text().await.context("Failed to read threat feed body")
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_FEED_BYTES {
+            anyhow::bail!(
+                "Threat feed {} exceeds maximum allowed size ({} > {} bytes)",
+                url,
+                len,
+                MAX_FEED_BYTES
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("Failed to read threat feed body")? {
+        if buf.len().saturating_add(chunk.len()) > MAX_FEED_BYTES {
+            anyhow::bail!(
+                "Threat feed {} response exceeded {} byte limit",
+                url,
+                MAX_FEED_BYTES
+            );
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).context("Threat feed response is not valid UTF-8")
+}
+
+pub fn sync_entries_to_bpf_maps(
+    map_path: &str,
+    entries: &[FeedEntry],
+    ttl_secs: u64,
+) -> Result<usize> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let rule = RuleValue {
+        action: 1,
+        _pad: 0,
+        created_at: now,
+        ttl_secs,
+    };
+
+    let mut inserted_count = 0usize;
+
+    #[cfg(target_os = "linux")]
+    {
+        let p = Path::new(map_path);
+        let pin_dir = if p.file_name().and_then(|n| n.to_str()) == Some("blocklist") {
+            p.parent().unwrap_or_else(|| Path::new("/sys/fs/bpf/xdp_guard"))
+        } else if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or_else(|| Path::new("/sys/fs/bpf/xdp_guard"))
+        };
+
+        let v4_path = pin_dir.join("blocklist");
+        if !v4_path.exists() {
+            anyhow::bail!(
+                "Pinned BPF map not found at {}. Is xdp-guard attached?",
+                v4_path.display()
+            );
+        }
+        let mut v4_map = HashMap::<MapData, u32, RuleValue>::try_from(Map::HashMap(
+            MapData::from_pin(&v4_path)?,
+        ))?;
+
+        let v4_cidr_path = pin_dir.join("cidr_blocklist_v4");
+        let mut v4_cidr_map = if v4_cidr_path.exists() {
+            Some(LpmTrie::<MapData, u32, RuleValue>::try_from(Map::LpmTrie(
+                MapData::from_pin(&v4_cidr_path)?,
+            ))?)
+        } else {
+            None
+        };
+
+        let v6_path = pin_dir.join("blocklist_v6");
+        let mut v6_map = if v6_path.exists() {
+            Some(HashMap::<MapData, [u8; 16], RuleValue>::try_from(
+                Map::HashMap(MapData::from_pin(&v6_path)?),
+            )?)
+        } else {
+            None
+        };
+
+        let v6_cidr_path = pin_dir.join("cidr_blocklist_v6");
+        let mut v6_cidr_map = if v6_cidr_path.exists() {
+            Some(LpmTrie::<MapData, [u8; 16], RuleValue>::try_from(
+                Map::LpmTrie(MapData::from_pin(&v6_cidr_path)?),
+            )?)
+        } else {
+            None
+        };
+
+        for entry in entries {
+            let ok = match *entry {
+                FeedEntry::V4Host(ip) => v4_map.insert(u32::from(ip), rule, 0).is_ok(),
+                FeedEntry::V4Cidr(ip, prefix) => match v4_cidr_map.as_mut() {
+                    Some(lpm) => lpm
+                        .insert(&LpmKey::new(prefix as u32, u32::from(ip).to_be()), rule, 0)
+                        .is_ok(),
+                    None => false,
+                },
+                FeedEntry::V6Host(ip) => match v6_map.as_mut() {
+                    Some(m6) => m6.insert(ip.octets(), rule, 0).is_ok(),
+                    None => false,
+                },
+                FeedEntry::V6Cidr(ip, prefix) => match v6_cidr_map.as_mut() {
+                    Some(lpm6) => lpm6
+                        .insert(&LpmKey::new(prefix as u32, ip.octets()), rule, 0)
+                        .is_ok(),
+                    None => false,
+                },
+            };
+            if ok {
+                inserted_count += 1;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (map_path, rule);
+        inserted_count = entries.len();
+    }
+
+    Ok(inserted_count)
 }
 
 pub fn sync_ips_to_bpf_map(map_path: &str, ips: &[Ipv4Addr], ttl_secs: u64) -> Result<usize> {
@@ -176,7 +372,7 @@ pub async fn run_threat_sync_cycle(
     ttl_secs: u64,
 ) -> Result<SyncStats> {
     let mut stats = SyncStats::default();
-    let mut collected_ips = HashSet::new();
+    let mut collected = HashSet::new();
 
     for provider in providers {
         match provider {
@@ -184,11 +380,9 @@ pub async fn run_threat_sync_cycle(
                 info!("Fetching Spamhaus DROP feed...");
                 match http_get("https://www.spamhaus.org/drop/drop.txt", &[]).await {
                     Ok(body) => {
-                        let ips = parse_spamhaus_drop(&body);
-                        stats.total_parsed += ips.len();
-                        for ip in ips {
-                            collected_ips.insert(ip);
-                        }
+                        let entries = parse_feed_entries(&body);
+                        stats.total_parsed += entries.len();
+                        collected.extend(entries);
                     }
                     Err(e) => {
                         warn!("Spamhaus DROP fetch failed: {}", e);
@@ -207,11 +401,9 @@ pub async fn run_threat_sync_cycle(
                 }
                 match http_get("https://api.abuseipdb.com/api/v2/blacklist", &headers).await {
                     Ok(body) => {
-                        let ips = parse_abuseipdb_feed(&body);
-                        stats.total_parsed += ips.len();
-                        for ip in ips {
-                            collected_ips.insert(ip);
-                        }
+                        let entries = parse_feed_entries(&body);
+                        stats.total_parsed += entries.len();
+                        collected.extend(entries);
                     }
                     Err(e) => {
                         warn!("AbuseIPDB fetch failed: {}", e);
@@ -223,11 +415,9 @@ pub async fn run_threat_sync_cycle(
                 info!("Fetching custom threat feed: {}...", url);
                 match http_get(url, &[]).await {
                     Ok(body) => {
-                        let ips = parse_abuseipdb_feed(&body);
-                        stats.total_parsed += ips.len();
-                        for ip in ips {
-                            collected_ips.insert(ip);
-                        }
+                        let entries = parse_feed_entries(&body);
+                        stats.total_parsed += entries.len();
+                        collected.extend(entries);
                     }
                     Err(e) => {
                         warn!("Custom feed {} fetch failed: {}", url, e);
@@ -238,15 +428,15 @@ pub async fn run_threat_sync_cycle(
         }
     }
 
-    stats.unique_ips = collected_ips.len();
-    let ip_list: Vec<Ipv4Addr> = collected_ips.into_iter().collect();
+    stats.unique_ips = collected.len();
+    let entry_list: Vec<FeedEntry> = collected.into_iter().collect();
 
-    match sync_ips_to_bpf_map(bpf_map_path, &ip_list, ttl_secs) {
+    match sync_entries_to_bpf_maps(bpf_map_path, &entry_list, ttl_secs) {
         Ok(inserted) => {
             stats.newly_blocked = inserted;
         }
         Err(e) => {
-            error!("Failed to sync IPs into eBPF map: {}", e);
+            error!("Failed to sync threat entries into eBPF maps: {}", e);
             stats.errors += 1;
         }
     }
@@ -344,5 +534,32 @@ mod tests {
 
         let res2 = expand_cidr_v4("192.168.1.0/30").unwrap();
         assert_eq!(res2.len(), 4);
+    }
+
+    #[test]
+    fn test_parse_feed_entries_cidr_and_v6() {
+        let feed = r#"
+; Spamhaus + custom CIDRs
+192.0.2.5/24 ; SBL100001
+10.20.0.0/16
+203.0.113.7/32
+198.51.100.9,100
+2001:db8:1::/48
+2001:db8::1/128
+2001:db8::2
+"#;
+        let entries = parse_feed_entries(feed);
+        assert_eq!(
+            entries,
+            vec![
+                FeedEntry::V4Cidr(Ipv4Addr::new(192, 0, 2, 0), 24),
+                FeedEntry::V4Cidr(Ipv4Addr::new(10, 20, 0, 0), 16),
+                FeedEntry::V4Host(Ipv4Addr::new(203, 0, 113, 7)),
+                FeedEntry::V4Host(Ipv4Addr::new(198, 51, 100, 9)),
+                FeedEntry::V6Cidr("2001:db8:1::".parse().unwrap(), 48),
+                FeedEntry::V6Host("2001:db8::1".parse().unwrap()),
+                FeedEntry::V6Host("2001:db8::2".parse().unwrap()),
+            ]
+        );
     }
 }

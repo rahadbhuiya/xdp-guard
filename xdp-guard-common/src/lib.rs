@@ -81,6 +81,7 @@ pub mod drop_reasons {
     pub const UDP_REFLECTION: u8 = 5;
     pub const ADMISSION_EXHAUSTION: u8 = 6;
     pub const IPV6_ICMPV6_FLOOD: u8 = 7;
+    pub const IPV6_EXT_HDR_EVASION: u8 = 8;
 
     pub fn as_str(reason: u8) -> &'static str {
         match reason {
@@ -91,6 +92,7 @@ pub mod drop_reasons {
             UDP_REFLECTION => "UDP_REFLECTION",
             ADMISSION_EXHAUSTION => "ADMISSION_EXHAUSTION",
             IPV6_ICMPV6_FLOOD => "IPV6_ICMPV6_FLOOD",
+            IPV6_EXT_HDR_EVASION => "IPV6_EXT_HDR_EVASION",
             _ => "UNKNOWN",
         }
     }
@@ -127,29 +129,40 @@ impl Default for AdaptiveConfig {
 
 impl AdaptiveConfig {
     pub fn compute_tuned(baseline_pps: u64, multiplier: f32, min_pps: u64, max_pps: u64) -> Self {
-        let scaled_pps = ((baseline_pps as f64) * (multiplier as f64)) as u64;
-        let clamped_pps = if scaled_pps < min_pps {
-            min_pps
-        } else if scaled_pps > max_pps {
-            max_pps
-        } else {
-            scaled_pps
-        };
-        let clamped_pps = if clamped_pps == 0 { 1 } else { clamped_pps };
+        Self::compute_tightened(baseline_pps, baseline_pps, multiplier, min_pps, max_pps)
+    }
 
-        let refill_ns = 1_000_000_000 / clamped_pps;
-        let capacity = if clamped_pps / 2 < 10 {
-            10
+    /// Tighten per-IP limits inversely as host traffic surges above `baseline_host_pps`.
+    /// Normal traffic (<= baseline * multiplier) keeps `max_pps`; flood surges scale down toward `min_pps`.
+    pub fn compute_tightened(
+        current_host_pps: u64,
+        baseline_host_pps: u64,
+        multiplier: f32,
+        min_pps: u64,
+        max_pps: u64,
+    ) -> Self {
+        let safe_min = min_pps.max(1);
+        let safe_max = max_pps.max(safe_min);
+        let base = baseline_host_pps.max(1) as f64;
+        let trigger = base * (multiplier.max(1.0) as f64);
+
+        let target_pps = if (current_host_pps as f64) <= trigger {
+            safe_max
         } else {
-            clamped_pps / 2
+            let pressure = (current_host_pps as f64) / trigger;
+            ((((safe_max as f64) / pressure) + 0.5) as u64).clamp(safe_min, safe_max)
         };
+
+        let clamped_pps = target_pps.clamp(safe_min, safe_max).max(1);
+        let refill_ns = (1_000_000_000 / clamped_pps).max(1);
+        let capacity = (clamped_pps / 2).max(10);
 
         Self {
             per_ip_capacity: capacity,
             per_ip_refill_ns: refill_ns,
             subnet_capacity: capacity * 5,
-            subnet_refill_ns: if refill_ns / 5 == 0 { 1 } else { refill_ns / 5 },
-            baseline_pps,
+            subnet_refill_ns: (refill_ns / 5).max(1),
+            baseline_pps: baseline_host_pps,
             multiplier_x1000: (multiplier * 1000.0) as u32,
             enabled: 1,
         }
@@ -192,19 +205,19 @@ mod tests {
         assert_eq!(core::mem::size_of::<AdaptiveConfig>(), 48);
         assert_eq!(core::mem::align_of::<AdaptiveConfig>(), 8);
 
-        let cfg = AdaptiveConfig::compute_tuned(1000, 3.0, 500, 50000);
+        let cfg = AdaptiveConfig::compute_tightened(1000, 1000, 3.0, 500, 50000);
         assert_eq!(cfg.enabled, 1);
         assert_eq!(cfg.baseline_pps, 1000);
         assert_eq!(cfg.multiplier_x1000, 3000);
-        assert_eq!(cfg.per_ip_refill_ns, 1_000_000_000 / 3000);
-        assert_eq!(cfg.per_ip_capacity, 1500);
+        assert_eq!(cfg.per_ip_refill_ns, 1_000_000_000 / 50000);
+        assert_eq!(cfg.per_ip_capacity, 25000);
 
-        let cfg_floor = AdaptiveConfig::compute_tuned(10, 2.0, 1000, 50000);
+        let cfg_surge = AdaptiveConfig::compute_tightened(6000, 1000, 3.0, 500, 50000);
+        assert_eq!(cfg_surge.per_ip_refill_ns, 1_000_000_000 / 25000);
+        assert_eq!(cfg_surge.per_ip_capacity, 12500);
+
+        let cfg_floor = AdaptiveConfig::compute_tightened(10_000_000, 1000, 2.0, 1000, 50000);
         assert_eq!(cfg_floor.per_ip_refill_ns, 1_000_000); // 1000 pps floor
         assert_eq!(cfg_floor.per_ip_capacity, 500);
-
-        let cfg_ceil = AdaptiveConfig::compute_tuned(100_000, 3.0, 1000, 50_000);
-        assert_eq!(cfg_ceil.per_ip_refill_ns, 1_000_000_000 / 50_000);
-        assert_eq!(cfg_ceil.per_ip_capacity, 25_000);
     }
 }

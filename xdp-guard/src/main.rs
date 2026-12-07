@@ -169,7 +169,7 @@ enum Commands {
         #[arg(long, default_value = "/sys/fs/bpf/xdp_guard/blocklist")]
         map_path: String,
 
-        /// Synchronize Spamhaus DROP & EDROP lists
+        /// Synchronize Spamhaus DROP blocklist (CIDR + IP)
         #[arg(long, default_value_t = true)]
         spamhaus: bool,
 
@@ -230,18 +230,9 @@ async fn main() -> Result<()> {
                 _ => XdpFlags::SKB_MODE,
             };
 
-            println!(
-                "Loading eBPF bytecode from {} into Linux kernel...",
-                ebpf_path
-            );
             #[cfg(target_os = "linux")]
             {
-                let data = std::fs::read(&ebpf_path)
-                    .with_context(|| format!("Failed to read eBPF binary from {}", ebpf_path))?;
-                println!("[+] eBPF binary loaded into memory ({} bytes)", data.len());
-
-                let mut bpf =
-                    Ebpf::load(&data).context("Failed to load eBPF program into kernel")?;
+                let mut bpf = load_ebpf_program(&ebpf_path)?;
 
                 let program: &mut Xdp = bpf
                     .program_mut("xdp_guard_filter")
@@ -249,6 +240,44 @@ async fn main() -> Result<()> {
                     .try_into()?;
 
                 program.load().context("program.load() failed")?;
+
+                // Configure MONITOR_ONLY_MAP and ADAPTIVE_CONFIG_MAP *before* attaching so
+                // there is zero enforcement window when starting in --monitor-only or custom limits.
+                if let Some(map) = bpf.map_mut("MONITOR_ONLY_MAP") {
+                    let mut arr = Array::<_, u32>::try_from(map)?;
+                    arr.set(0, if monitor_only { 1u32 } else { 0u32 }, 0)?;
+                    if monitor_only {
+                        println!(
+                            "[!] MONITOR-ONLY MODE ACTIVE: packets are logged/counted but never dropped (XDP_PASS)"
+                        );
+                    }
+                } else if monitor_only {
+                    anyhow::bail!(
+                        "MONITOR_ONLY_MAP not found in eBPF object; refusing to run --monitor-only"
+                    );
+                }
+
+                if per_ip_pps.is_some() || subnet_pps.is_some() {
+                    if let Some(map) = bpf.map_mut("ADAPTIVE_CONFIG_MAP") {
+                        let ip_pps = per_ip_pps.unwrap_or(1000).max(1);
+                        let sub_pps = subnet_pps.unwrap_or(5000).max(1);
+                        let cfg = AdaptiveConfig {
+                            per_ip_capacity: ip_pps,
+                            per_ip_refill_ns: (1_000_000_000 / ip_pps).max(1),
+                            subnet_capacity: sub_pps,
+                            subnet_refill_ns: (1_000_000_000 / sub_pps).max(1),
+                            baseline_pps: ip_pps,
+                            multiplier_x1000: 1000,
+                            enabled: 1,
+                        };
+                        let mut arr = Array::<_, AdaptiveConfig>::try_from(map)?;
+                        arr.set(0, cfg, 0)?;
+                        println!(
+                            "[+] Applied runtime limits: per-IP={} pps, subnet={} pps",
+                            ip_pps, sub_pps
+                        );
+                    }
+                }
 
                 // Attach to each interface (multi-NIC / bonded LACP coordination)
                 // Automatically falls back hw -> drv -> skb when NIC driver lacks native XDP support.
@@ -358,44 +387,12 @@ async fn main() -> Result<()> {
                 }
                 if let Some(map) = bpf.take_map("ADAPTIVE_CONFIG_MAP") {
                     let _ = map.pin(format!("{}/adaptive_config", pin_path));
-                    if per_ip_pps.is_some() || subnet_pps.is_some() {
-                        let ip_pps = per_ip_pps.unwrap_or(1000).max(1);
-                        let sub_pps = subnet_pps.unwrap_or(5000).max(1);
-                        let cfg = AdaptiveConfig {
-                            per_ip_capacity: ip_pps,
-                            per_ip_refill_ns: (1_000_000_000 / ip_pps).max(1),
-                            subnet_capacity: sub_pps,
-                            subnet_refill_ns: (1_000_000_000 / sub_pps).max(1),
-                            baseline_pps: ip_pps,
-                            multiplier_x1000: 1000,
-                            enabled: 1,
-                        };
-                        if let Ok(mut arr) = Array::<MapData, AdaptiveConfig>::try_from(Map::Array(
-                            MapData::from_pin(format!("{}/adaptive_config", pin_path))?,
-                        )) {
-                            let _ = arr.set(0, cfg, 0);
-                            println!(
-                                "[+] Applied runtime limits: per-IP={} pps, subnet={} pps",
-                                ip_pps, sub_pps
-                            );
-                        }
-                    }
                 }
                 if let Some(map) = bpf.take_map("MONITOR_ONLY_MAP") {
                     let mon_pin = format!("{}/monitor_only", pin_path);
                     map.pin(&mon_pin).with_context(|| {
                         format!("Failed to pin MONITOR_ONLY_MAP at {}", mon_pin)
                     })?;
-                    let mut arr =
-                        Array::<MapData, u32>::try_from(Map::Array(MapData::from_pin(&mon_pin)?))?;
-                    arr.set(0, if monitor_only { 1u32 } else { 0u32 }, 0)?;
-                    if monitor_only {
-                        println!(
-                            "[!] MONITOR-ONLY MODE ACTIVE: packets are logged/counted but never dropped (XDP_PASS)"
-                        );
-                    }
-                } else if monitor_only {
-                    anyhow::bail!("MONITOR_ONLY_MAP not found in eBPF object; refusing to run --monitor-only");
                 }
 
                 // Background TTL expiration sweeper for BLOCKLIST_MAP and IPV6_BLOCKLIST_MAP
@@ -528,6 +525,21 @@ async fn main() -> Result<()> {
                             );
                         }
                     }
+                    CidrTarget::V6(ip, 128) => {
+                        let map_path = format!("{}/blocklist_v6", BPF_FS_PATH);
+                        if Path::new(&map_path).exists() {
+                            let mut hash_map = HashMap::<MapData, [u8; 16], RuleValue>::try_from(
+                                Map::HashMap(MapData::from_pin(&map_path)?),
+                            )?;
+                            hash_map.insert(ip.octets(), rule, 0)?;
+                            println!(
+                                "{} IPv6 /128 blocked in kernel hash map.",
+                                "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!("blocklist_v6 not pinned at {}. Run `attach` first.", map_path);
+                        }
+                    }
                     CidrTarget::V6(ip, prefix) => {
                         let map_path = format!("{}/cidr_blocklist_v6", BPF_FS_PATH);
                         if Path::new(&map_path).exists() {
@@ -540,9 +552,7 @@ async fn main() -> Result<()> {
                                 "[SUCCESS]".green().bold()
                             );
                         } else {
-                            eprintln!(
-                                "[-] Error: cidr_blocklist_v6 not pinned. Run `attach` first."
-                            );
+                            anyhow::bail!("cidr_blocklist_v6 not pinned at {}. Run `attach` first.", map_path);
                         }
                     }
                 }
@@ -588,6 +598,21 @@ async fn main() -> Result<()> {
                             );
                         }
                     }
+                    CidrTarget::V6(ip, 128) => {
+                        let map_path = format!("{}/blocklist_v6", BPF_FS_PATH);
+                        if Path::new(&map_path).exists() {
+                            let mut hash_map = HashMap::<MapData, [u8; 16], RuleValue>::try_from(
+                                Map::HashMap(MapData::from_pin(&map_path)?),
+                            )?;
+                            hash_map.remove(&ip.octets())?;
+                            println!(
+                                "{} IPv6 /128 removed from kernel hash map.",
+                                "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!("blocklist_v6 not pinned at {}. Run `attach` first.", map_path);
+                        }
+                    }
                     CidrTarget::V6(ip, prefix) => {
                         let map_path = format!("{}/cidr_blocklist_v6", BPF_FS_PATH);
                         if Path::new(&map_path).exists() {
@@ -599,6 +624,8 @@ async fn main() -> Result<()> {
                                 "{} IPv6 CIDR /{prefix} removed from LPM Trie.",
                                 "[SUCCESS]".green().bold()
                             );
+                        } else {
+                            anyhow::bail!("cidr_blocklist_v6 not pinned at {}. Run `attach` first.", map_path);
                         }
                     }
                 }
@@ -647,6 +674,21 @@ async fn main() -> Result<()> {
                             );
                         }
                     }
+                    CidrTarget::V6(ip, 128) => {
+                        let map_path = format!("{}/allowlist_v6", BPF_FS_PATH);
+                        if Path::new(&map_path).exists() {
+                            let mut hash_map = HashMap::<MapData, [u8; 16], RuleValue>::try_from(
+                                Map::HashMap(MapData::from_pin(&map_path)?),
+                            )?;
+                            hash_map.insert(ip.octets(), rule, 0)?;
+                            println!(
+                                "{} Fast-path IPv6 /128 allowlist updated.",
+                                "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!("allowlist_v6 not pinned at {}. Run `attach` first.", map_path);
+                        }
+                    }
                     CidrTarget::V6(ip, prefix) => {
                         let map_path = format!("{}/cidr_allowlist_v6", BPF_FS_PATH);
                         if Path::new(&map_path).exists() {
@@ -658,6 +700,8 @@ async fn main() -> Result<()> {
                                 "{} IPv6 CIDR /{prefix} allowlisted in LPM Trie.",
                                 "[SUCCESS]".green().bold()
                             );
+                        } else {
+                            anyhow::bail!("cidr_allowlist_v6 not pinned at {}. Run `attach` first.", map_path);
                         }
                     }
                 }
@@ -1197,6 +1241,7 @@ async fn run_adaptive_tuner(
             0
         };
         let mut last_check = std::time::Instant::now();
+        let mut baseline_pps: Option<u64> = None;
 
         loop {
             sleep(Duration::from_secs(interval_secs)).await;
@@ -1218,13 +1263,38 @@ async fn run_adaptive_tuner(
                         0
                     };
 
-                    let tuned =
-                        AdaptiveConfig::compute_tuned(current_pps, multiplier, min_pps, max_pps);
+                    let base = match baseline_pps {
+                        None => {
+                            let init = current_pps.max(1);
+                            baseline_pps = Some(init);
+                            init
+                        }
+                        Some(prev) => {
+                            // Slowly adapt EWMA baseline only when not surging above trigger
+                            let next = if (current_pps as f64) <= (prev as f64) * (multiplier as f64) {
+                                ((prev as f64) * 0.8 + (current_pps as f64) * 0.2).round() as u64
+                            } else {
+                                prev
+                            }
+                            .max(1);
+                            baseline_pps = Some(next);
+                            next
+                        }
+                    };
+
+                    let tuned = AdaptiveConfig::compute_tightened(
+                        current_pps,
+                        base,
+                        multiplier,
+                        min_pps,
+                        max_pps,
+                    );
 
                     println!(
-                        "[{}] Baseline: {} pps -> Dynamic Threshold: {} pps (Burst: {}, Refill: {}ns)",
+                        "[{}] Host: {} pps (Baseline: {} pps) -> Per-IP Limit: {} pps (Burst: {}, Refill: {}ns)",
                         chrono::Local::now().format("%H:%M:%S"),
                         current_pps.to_string().cyan(),
+                        base.to_string().yellow(),
                         (1_000_000_000 / tuned.per_ip_refill_ns).to_string().green().bold(),
                         tuned.per_ip_capacity,
                         tuned.per_ip_refill_ns
@@ -1284,6 +1354,36 @@ fn parse_cidr(input: &str) -> Result<CidrTarget> {
 
 fn is_rule_expired(rule: &RuleValue, now_unix: u64) -> bool {
     rule.ttl_secs > 0 && now_unix >= rule.created_at.saturating_add(rule.ttl_secs)
+}
+
+#[cfg(target_os = "linux")]
+fn load_ebpf_program(ebpf_path: &str) -> Result<Ebpf> {
+    if ebpf_path != DEFAULT_EBPF_PATH || Path::new(ebpf_path).exists() {
+        println!(
+            "Loading eBPF bytecode from {} into Linux kernel...",
+            ebpf_path
+        );
+        let data = std::fs::read(ebpf_path)
+            .with_context(|| format!("Failed to read eBPF binary from {}", ebpf_path))?;
+        println!("[+] eBPF binary loaded into memory ({} bytes)", data.len());
+        return Ebpf::load(&data).context("Failed to load eBPF program into kernel");
+    }
+
+    #[cfg(has_embedded_ebpf)]
+    {
+        let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/xdp-guard-ebpf"));
+        println!(
+            "[+] Loading embedded eBPF bytecode ({} bytes) into Linux kernel...",
+            bytes.len()
+        );
+        return Ebpf::load(bytes).context("Failed to load embedded eBPF program into kernel");
+    }
+
+    #[cfg(not(has_embedded_ebpf))]
+    anyhow::bail!(
+        "eBPF bytecode not found at {} and no embedded ELF was compiled in. Run `cargo xtask build-ebpf` or pass `--ebpf-path`.",
+        ebpf_path
+    )
 }
 
 #[cfg(target_os = "linux")]

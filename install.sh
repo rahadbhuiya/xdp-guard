@@ -2,7 +2,7 @@
 set -e
 
 # xdp-guard installer
-# Installs pre-compiled xdp-guard binary and systemd service on Linux
+# Installs xdp-guard binary on Linux
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -58,5 +58,5 @@ echo "${GREEN}[+] xdp-guard installed successfully at /usr/local/bin/xdp-guard${
 echo ""
 echo "Quick Start:"
 echo "  xdp-guard attach -i eth0"
-echo "  xdp-guard block -i 198.51.100.24"
+echo "  xdp-guard block 198.51.100.24"
 echo "  xdp-guard stats"

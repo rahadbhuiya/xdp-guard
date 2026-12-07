@@ -783,7 +783,7 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
             0,
             0,
             next_hdr,
-            drop_reasons::ADMISSION_EXHAUSTION,
+            drop_reasons::IPV6_EXT_HDR_EVASION,
             6,
             packet_len as u32,
         );

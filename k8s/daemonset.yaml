@@ -45,12 +45,13 @@ spec:
               TARGET_IFACE=${TARGET_IFACE:-eth0}
               TARGET_MODE=${XDP_MODE:-skb}
               
-              echo "[+] Attaching xdp-guard to ${TARGET_IFACE} (mode: ${TARGET_MODE})..."
-              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" &
-              
-              sleep 2
               echo "[+] Starting Prometheus Metrics Exporter on 0.0.0.0:9184..."
-              exec /usr/local/bin/xdp-guard exporter --listen "0.0.0.0:9184"
+              /usr/local/bin/xdp-guard exporter --listen "0.0.0.0:9184" &
+              EXP_PID=$!
+              trap "kill ${EXP_PID} 2>/dev/null || true" EXIT INT TERM
+
+              echo "[+] Attaching xdp-guard to ${TARGET_IFACE} (mode: ${TARGET_MODE})..."
+              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}"
           env:
             - name: IFACE
               value: ""

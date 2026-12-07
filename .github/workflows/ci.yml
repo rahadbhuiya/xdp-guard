@@ -51,5 +51,31 @@ jobs:
         run: cargo +stable test --package xdp-guard --package xdp-guard-common
 
       - name: Run Clippy (Userspace)
-        continue-on-error: true
         run: cargo +stable clippy --package xdp-guard --package xdp-guard-common
+
+      - name: Kernel Verifier & Veth Smoke Test
+        run: |
+          sudo ip netns add xdp_ci_c
+          sudo ip netns add xdp_ci_s
+          sudo ip link add veth_ci_c type veth peer name veth_ci_s
+          sudo ip link set veth_ci_c netns xdp_ci_c
+          sudo ip link set veth_ci_s netns xdp_ci_s
+          sudo ip netns exec xdp_ci_c ip addr add 10.200.0.2/24 dev veth_ci_c
+          sudo ip netns exec xdp_ci_c ip link set veth_ci_c up
+          sudo ip netns exec xdp_ci_c ip link set lo up
+          sudo ip netns exec xdp_ci_s ip addr add 10.200.0.1/24 dev veth_ci_s
+          sudo ip netns exec xdp_ci_s ip link set veth_ci_s up
+          sudo ip netns exec xdp_ci_s ip link set lo up
+          sudo ip netns exec xdp_ci_s ./target/release/xdp-guard attach --iface veth_ci_s --mode skb --monitor-only > /tmp/xdp_attach.log 2>&1 &
+          ATTACH_PID=$!
+          sleep 3
+          if ! kill -0 $ATTACH_PID 2>/dev/null; then
+            cat /tmp/xdp_attach.log
+            exit 1
+          fi
+          sudo ip netns exec xdp_ci_c ping -c 2 10.200.0.1
+          sudo nsenter -t $ATTACH_PID -m -n ./target/release/xdp-guard block 1.2.3.0/24 --ttl 2
+          sudo ip netns exec xdp_ci_s ./target/release/xdp-guard detach --iface veth_ci_s || true
+          sudo kill $ATTACH_PID 2>/dev/null || true
+          sudo ip netns del xdp_ci_c || true
+          sudo ip netns del xdp_ci_s || true
