@@ -219,10 +219,18 @@ fn try_consume_token(
     let new_tokens = elapsed_ns / safe_refill;
 
     if new_tokens > 0 {
-        state.tokens = state.tokens.saturating_add(new_tokens).min(capacity);
-        state.last_update_ns = state
-            .last_update_ns
-            .saturating_add(new_tokens.saturating_mul(safe_refill));
+        let added = if new_tokens >= capacity {
+            capacity
+        } else {
+            let sum = state.tokens + new_tokens;
+            if sum > capacity {
+                capacity
+            } else {
+                sum
+            }
+        };
+        state.tokens = added;
+        state.last_update_ns += new_tokens * safe_refill;
     }
 
     if state.tokens > 0 {
@@ -869,7 +877,7 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
             let icmp_type = unsafe { core::ptr::read_unaligned(icmp_hdr_ptr) }[0];
             // RFC 4861 Neighbor Discovery (RS=133, RA=134, NS=135, NA=136, Redirect=137) requires hop_limit == 255.
             // Exempt ND from admission/rate-limits so IPv6 floods cannot break gateway reachability.
-            if (133..=137).contains(&icmp_type) && hop_limit == 255 {
+            if icmp_type >= 133 && icmp_type <= 137 && hop_limit == 255 {
                 record_metric(true, packet_len);
                 return Ok(xdp_action::XDP_PASS);
             }
