@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 aya-ebpf = "0.2.1"
 xdp-guard-common = { path = "../xdp-guard-common" }
-network-types = "0.0.7"
+network-types = "0.2.0"
 
 [[bin]]
 name = "xdp-guard-ebpf"
