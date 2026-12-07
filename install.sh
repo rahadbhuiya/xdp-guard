@@ -32,25 +32,24 @@ case "$ARCH" in
         ;;
 esac
 
-# Check Cargo / Rust availability
-if command -v cargo >/dev/null 2>&1; then
-    echo "${GREEN}[*] Rust toolchain detected. Installing via cargo...${NC}"
-    cargo install xdp-guard --locked
-    INSTALL_DIR="/usr/local/bin"
-    cp "$(which xdp-guard 2>/dev/null || echo "$HOME/.cargo/bin/xdp-guard")" "$INSTALL_DIR/xdp-guard"
+# Download prebuilt release binary (contains embedded eBPF ELF); fallback to source build if inside repo
+echo "${BLUE}[*] Fetching latest release binary (with embedded eBPF ELF) from GitHub...${NC}"
+LATEST_URL="https://github.com/rahadbhuiya/xdp-guard/releases/latest/download/xdp-guard-${TARGET}.tar.gz"
+TMP_DIR=$(mktemp -d)
+
+if curl -sSLf "$LATEST_URL" -o "$TMP_DIR/xdp-guard.tar.gz" 2>/dev/null; then
+    tar -xzf "$TMP_DIR/xdp-guard.tar.gz" -C "$TMP_DIR"
+    install -m 755 "$TMP_DIR/xdp-guard" /usr/local/bin/xdp-guard
+    rm -rf "$TMP_DIR"
+elif [ -f "Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+    rm -rf "$TMP_DIR"
+    echo "${GREEN}[*] Release archive unavailable; building eBPF + userspace from source...${NC}"
+    cargo xtask build-ebpf && cargo build --release --locked
+    install -m 755 target/release/xdp-guard /usr/local/bin/xdp-guard
 else
-    echo "${BLUE}[*] Fetching latest release binary from GitHub...${NC}"
-    LATEST_URL="https://github.com/rahadbhuiya/xdp-guard/releases/latest/download/xdp-guard-${TARGET}.tar.gz"
-    TMP_DIR=$(mktemp -d)
-    
-    if curl -sSLf "$LATEST_URL" -o "$TMP_DIR/xdp-guard.tar.gz" 2>/dev/null; then
-        tar -xzf "$TMP_DIR/xdp-guard.tar.gz" -C "$TMP_DIR"
-        install -m 755 "$TMP_DIR/xdp-guard" /usr/local/bin/xdp-guard
-        rm -rf "$TMP_DIR"
-    else
-        echo "${RED}Binary download failed. Please ensure Rust is installed or download from releases page.${NC}"
-        exit 1
-    fi
+    rm -rf "$TMP_DIR"
+    echo "${RED}Binary download failed and not inside a source checkout with cargo. See README.md for build instructions.${NC}"
+    exit 1
 fi
 
 chmod +x /usr/local/bin/xdp-guard

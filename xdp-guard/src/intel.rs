@@ -44,28 +44,102 @@ fn mask_v6(ip: Ipv6Addr, prefix: u8) -> Ipv6Addr {
     Ipv6Addr::from(u128::from(ip) & mask)
 }
 
-fn is_safe_public_v4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_multicast()
-        && !ip.is_unspecified()
-        && !ip.is_broadcast()
-        && !is_cgnat
+fn cidr_bounds_v4(net: Ipv4Addr, prefix: u8) -> (u32, u32) {
+    let start = u32::from(mask_v4(net, prefix));
+    let host_mask = if prefix == 0 {
+        u32::MAX
+    } else {
+        u32::MAX >> prefix
+    };
+    (start, start | host_mask)
 }
 
-fn is_safe_public_v6(ip: Ipv6Addr) -> bool {
-    let segs = ip.segments();
-    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_ula && !is_link_local
+fn cidr_bounds_v6(net: Ipv6Addr, prefix: u8) -> (u128, u128) {
+    let start = u128::from(mask_v6(net, prefix));
+    let host_mask = if prefix == 0 {
+        u128::MAX
+    } else {
+        u128::MAX >> prefix
+    };
+    (start, start | host_mask)
+}
+
+fn ranges_overlap_u32(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+fn ranges_overlap_u128(a: (u128, u128), b: (u128, u128)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+fn read_system_dns_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Ok(ip) = IpAddr::from_str(tok) {
+                        ips.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
+fn cidr_overlaps_protected_v4(net: Ipv4Addr, prefix: u8, protected_hosts: &[IpAddr]) -> bool {
+    const PROTECTED_V4: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(0, 0, 0, 0), 8),       // "this" network
+        (Ipv4Addr::new(10, 0, 0, 0), 8),      // RFC1918
+        (Ipv4Addr::new(100, 64, 0, 0), 10),   // CGNAT RFC6598
+        (Ipv4Addr::new(127, 0, 0, 0), 8),     // loopback
+        (Ipv4Addr::new(169, 254, 0, 0), 16),  // link-local
+        (Ipv4Addr::new(172, 16, 0, 0), 12),   // RFC1918
+        (Ipv4Addr::new(192, 0, 0, 0), 24),    // IETF protocol assignments
+        (Ipv4Addr::new(192, 168, 0, 0), 16),  // RFC1918
+        (Ipv4Addr::new(224, 0, 0, 0), 3),     // multicast + reserved (224.0.0.0 - 255.255.255.255)
+    ];
+    let candidate = cidr_bounds_v4(net, prefix);
+    if PROTECTED_V4
+        .iter()
+        .any(|&(p_ip, p_len)| ranges_overlap_u32(candidate, cidr_bounds_v4(p_ip, p_len)))
+    {
+        return true;
+    }
+    protected_hosts.iter().any(|ip| match ip {
+        IpAddr::V4(v4) => ranges_overlap_u32(candidate, cidr_bounds_v4(*v4, 32)),
+        IpAddr::V6(_) => false,
+    })
+}
+
+fn cidr_overlaps_protected_v6(net: Ipv6Addr, prefix: u8, protected_hosts: &[IpAddr]) -> bool {
+    let protected_v6: [(Ipv6Addr, u8); 5] = [
+        (Ipv6Addr::UNSPECIFIED, 128),
+        (Ipv6Addr::LOCALHOST, 128),
+        (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),  // ULA
+        (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), // link-local
+        (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),  // multicast
+    ];
+    let candidate = cidr_bounds_v6(net, prefix);
+    if protected_v6
+        .iter()
+        .any(|&(p_ip, p_len)| ranges_overlap_u128(candidate, cidr_bounds_v6(p_ip, p_len)))
+    {
+        return true;
+    }
+    protected_hosts.iter().any(|ip| match ip {
+        IpAddr::V6(v6) => ranges_overlap_u128(candidate, cidr_bounds_v6(*v6, 128)),
+        IpAddr::V4(_) => false,
+    })
 }
 
 /// Parse plain IPs and CIDRs (IPv4 and IPv6) from threat feed text without expanding large prefixes.
-/// Rejects overly broad prefixes (`< /8` IPv4, `< /19` IPv6) and private/loopback/link-local ranges.
+/// Rejects overly broad prefixes (`< /12` IPv4, `< /19` IPv6) and any CIDR overlapping
+/// private, loopback, link-local, CGNAT, multicast, or system DNS resolver ranges.
 pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
+    let protected_hosts = read_system_dns_ips();
     let mut entries = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -85,9 +159,9 @@ pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
                 continue;
             };
             match IpAddr::from_str(addr_str.trim()) {
-                Ok(IpAddr::V4(v4)) if (8..=32).contains(&prefix) => {
+                Ok(IpAddr::V4(v4)) if (12..=32).contains(&prefix) => {
                     let masked = mask_v4(v4, prefix);
-                    if !is_safe_public_v4(masked) {
+                    if cidr_overlaps_protected_v4(masked, prefix, &protected_hosts) {
                         continue;
                     }
                     if prefix == 32 {
@@ -98,7 +172,7 @@ pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
                 }
                 Ok(IpAddr::V6(v6)) if (19..=128).contains(&prefix) => {
                     let masked = mask_v6(v6, prefix);
-                    if !is_safe_public_v6(masked) {
+                    if cidr_overlaps_protected_v6(masked, prefix, &protected_hosts) {
                         continue;
                     }
                     if prefix == 128 {
@@ -111,8 +185,12 @@ pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
             }
         } else if let Ok(addr) = IpAddr::from_str(token) {
             match addr {
-                IpAddr::V4(v4) if is_safe_public_v4(v4) => entries.push(FeedEntry::V4Host(v4)),
-                IpAddr::V6(v6) if is_safe_public_v6(v6) => entries.push(FeedEntry::V6Host(v6)),
+                IpAddr::V4(v4) if !cidr_overlaps_protected_v4(v4, 32, &protected_hosts) => {
+                    entries.push(FeedEntry::V4Host(v4))
+                }
+                IpAddr::V6(v6) if !cidr_overlaps_protected_v6(v6, 128, &protected_hosts) => {
+                    entries.push(FeedEntry::V6Host(v6))
+                }
                 _ => {}
             }
         }
@@ -559,6 +637,9 @@ mod tests {
 0.0.0.0/0
 ::/0
 1.0.0.0/4
+8.0.0.0/8
+172.0.0.0/11
+192.128.0.0/9
 2000::/12
 10.0.0.0/8
 192.168.1.0/24

@@ -102,5 +102,32 @@ jobs:
             echo "ERROR: expected ping to be dropped by CIDR /24 LPM rule"
             exit 1
           fi
-          sleep 7
-          sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1
+          TTL_OK=0
+          for _ in $(seq 1 15); do
+            sleep 1
+            if sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1; then
+              TTL_OK=1
+              break
+            fi
+          done
+          if [ "$TTL_OK" -ne 1 ]; then
+            echo "ERROR: CIDR /24 LPM TTL rule did not expire within 15s"
+            exit 1
+          fi
+          sudo nsenter -t "$ATTACH_PID" -m -n "$BIN" block 10.200.0.2 --ttl 2
+          if sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1; then
+            echo "ERROR: expected ping to be dropped by /32 hash rule"
+            exit 1
+          fi
+          HASH_TTL_OK=0
+          for _ in $(seq 1 15); do
+            sleep 1
+            if sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1; then
+              HASH_TTL_OK=1
+              break
+            fi
+          done
+          if [ "$HASH_TTL_OK" -ne 1 ]; then
+            echo "ERROR: /32 hash TTL rule did not expire within 15s"
+            exit 1
+          fi

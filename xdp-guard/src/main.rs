@@ -45,6 +45,10 @@ const DEFAULT_EBPF_PATH: &str = "target/bpfel-unknown-none/release/xdp-guard-ebp
     about = "Production Linux XDP Firewall & Adaptive Rate Limiter in Rust (Aya)"
 )]
 struct Cli {
+    /// Custom BPF filesystem path for shared map pinning across NICs/bonds
+    #[arg(long, global = true, default_value = BPF_FS_PATH)]
+    pin_path: String,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -64,10 +68,6 @@ enum Commands {
         #[arg(long, default_value = DEFAULT_EBPF_PATH)]
         ebpf_path: String,
 
-        /// Custom BPF filesystem path for shared map pinning across NICs/bonds
-        #[arg(long, default_value = BPF_FS_PATH)]
-        pin_path: String,
-
         /// Optional initial per-IP rate limit in packets/sec
         #[arg(long)]
         per_ip_pps: Option<u64>,
@@ -86,10 +86,6 @@ enum Commands {
         /// Network interface(s) to detach from
         #[arg(short, long, default_values = &["eth0"], value_delimiter = ',')]
         iface: Vec<String>,
-
-        /// Pinned map directory path to clean up
-        #[arg(long, default_value = BPF_FS_PATH)]
-        pin_path: String,
     },
 
     /// Add an IP or CIDR subnet (IPv4/IPv6) to BLOCKLIST / LPM Trie
@@ -105,6 +101,9 @@ enum Commands {
     /// Add an IP or CIDR subnet (IPv4/IPv6) to ALLOWLIST / LPM Trie
     Allow { target: String },
 
+    /// Remove an IP or CIDR subnet (IPv4/IPv6) from ALLOWLIST / LPM Trie
+    Unallow { target: String },
+
     /// Dynamically update kernel rate-limit thresholds without detaching XDP
     SetLimits {
         #[arg(long, default_value_t = 1000)]
@@ -115,8 +114,6 @@ enum Commands {
         subnet_pps: u64,
         #[arg(long, default_value_t = 5000)]
         subnet_burst: u64,
-        #[arg(long, default_value = BPF_FS_PATH)]
-        pin_path: String,
     },
 
     /// Read live telemetry directly from kernel STATS_MAP
@@ -156,10 +153,6 @@ enum Commands {
     SetMode {
         /// Target mode: `enforce` or `monitor`
         mode: String,
-
-        /// Custom BPF filesystem path for pinned maps
-        #[arg(long, default_value = BPF_FS_PATH)]
-        pin_path: String,
     },
 
     /// Run Prometheus metrics exporter HTTP daemon
@@ -213,13 +206,13 @@ enum Commands {
 async fn main() -> Result<()> {
     env_logger::init();
     let cli = Cli::parse();
+    let pin_path = cli.pin_path;
 
     match cli.command {
         Commands::Attach {
             iface,
             mode,
             ebpf_path,
-            pin_path,
             per_ip_pps,
             subnet_pps,
             monitor_only,
@@ -451,7 +444,7 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Detach { iface, pin_path } => {
+        Commands::Detach { iface } => {
             println!("Detaching XDP filter from {}...", iface.join(", "));
             #[cfg(target_os = "linux")]
             {
@@ -479,7 +472,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Monitor { json, count } => {
-            monitor_security_events(json, count).await?;
+            monitor_security_events(&pin_path, json, count).await?;
         }
 
         Commands::Tune {
@@ -488,7 +481,7 @@ async fn main() -> Result<()> {
             min_pps,
             max_pps,
         } => {
-            run_adaptive_tuner(interval_secs, multiplier, min_pps, max_pps).await?;
+            run_adaptive_tuner(&pin_path, interval_secs, multiplier, min_pps, max_pps).await?;
         }
 
         Commands::Block { target, ttl } => {
@@ -511,7 +504,7 @@ async fn main() -> Result<()> {
                 };
                 match parsed {
                     CidrTarget::V4(ip, 32) => {
-                        let map_path = format!("{}/blocklist", BPF_FS_PATH);
+                        let map_path = format!("{}/blocklist", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut hash_map = HashMap::<MapData, u32, RuleValue>::try_from(
                                 Map::HashMap(MapData::from_pin(&map_path)?),
@@ -523,7 +516,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V4(ip, prefix) => {
-                        let map_path = format!("{}/cidr_blocklist_v4", BPF_FS_PATH);
+                        let map_path = format!("{}/cidr_blocklist_v4", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut lpm = LpmTrie::<MapData, u32, RuleValue>::try_from(
                                 Map::LpmTrie(MapData::from_pin(&map_path)?),
@@ -541,7 +534,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V6(ip, 128) => {
-                        let map_path = format!("{}/blocklist_v6", BPF_FS_PATH);
+                        let map_path = format!("{}/blocklist_v6", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut hash_map = HashMap::<MapData, [u8; 16], RuleValue>::try_from(
                                 Map::HashMap(MapData::from_pin(&map_path)?),
@@ -556,7 +549,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V6(ip, prefix) => {
-                        let map_path = format!("{}/cidr_blocklist_v6", BPF_FS_PATH);
+                        let map_path = format!("{}/cidr_blocklist_v6", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut lpm = LpmTrie::<MapData, [u8; 16], RuleValue>::try_from(
                                 Map::LpmTrie(MapData::from_pin(&map_path)?),
@@ -588,7 +581,7 @@ async fn main() -> Result<()> {
             {
                 match parsed {
                     CidrTarget::V4(ip, 32) => {
-                        let map_path = format!("{}/blocklist", BPF_FS_PATH);
+                        let map_path = format!("{}/blocklist", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut hash_map = HashMap::<MapData, u32, RuleValue>::try_from(
                                 Map::HashMap(MapData::from_pin(&map_path)?),
@@ -603,7 +596,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V4(ip, prefix) => {
-                        let map_path = format!("{}/cidr_blocklist_v4", BPF_FS_PATH);
+                        let map_path = format!("{}/cidr_blocklist_v4", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut lpm = LpmTrie::<MapData, u32, RuleValue>::try_from(
                                 Map::LpmTrie(MapData::from_pin(&map_path)?),
@@ -621,7 +614,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V6(ip, 128) => {
-                        let map_path = format!("{}/blocklist_v6", BPF_FS_PATH);
+                        let map_path = format!("{}/blocklist_v6", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut hash_map = HashMap::<MapData, [u8; 16], RuleValue>::try_from(
                                 Map::HashMap(MapData::from_pin(&map_path)?),
@@ -636,7 +629,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V6(ip, prefix) => {
-                        let map_path = format!("{}/cidr_blocklist_v6", BPF_FS_PATH);
+                        let map_path = format!("{}/cidr_blocklist_v6", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut lpm = LpmTrie::<MapData, [u8; 16], RuleValue>::try_from(
                                 Map::LpmTrie(MapData::from_pin(&map_path)?),
@@ -671,7 +664,7 @@ async fn main() -> Result<()> {
                 };
                 match parsed {
                     CidrTarget::V4(ip, 32) => {
-                        let map_path = format!("{}/allowlist", BPF_FS_PATH);
+                        let map_path = format!("{}/allowlist", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut hash_map = HashMap::<MapData, u32, RuleValue>::try_from(
                                 Map::HashMap(MapData::from_pin(&map_path)?),
@@ -686,7 +679,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V4(ip, prefix) => {
-                        let map_path = format!("{}/cidr_allowlist_v4", BPF_FS_PATH);
+                        let map_path = format!("{}/cidr_allowlist_v4", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut lpm = LpmTrie::<MapData, u32, RuleValue>::try_from(
                                 Map::LpmTrie(MapData::from_pin(&map_path)?),
@@ -704,7 +697,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V6(ip, 128) => {
-                        let map_path = format!("{}/allowlist_v6", BPF_FS_PATH);
+                        let map_path = format!("{}/allowlist_v6", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut hash_map = HashMap::<MapData, [u8; 16], RuleValue>::try_from(
                                 Map::HashMap(MapData::from_pin(&map_path)?),
@@ -719,7 +712,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     CidrTarget::V6(ip, prefix) => {
-                        let map_path = format!("{}/cidr_allowlist_v6", BPF_FS_PATH);
+                        let map_path = format!("{}/cidr_allowlist_v6", pin_path);
                         if Path::new(&map_path).exists() {
                             let mut lpm = LpmTrie::<MapData, [u8; 16], RuleValue>::try_from(
                                 Map::LpmTrie(MapData::from_pin(&map_path)?),
@@ -739,12 +732,86 @@ async fn main() -> Result<()> {
             println!("{} {:?} whitelisted.", "[OK]".green(), parsed);
         }
 
+        Commands::Unallow { target } => {
+            let parsed = parse_cidr(&target)?;
+            println!("Removing {} from kernel allowlist/LPM trie...", target);
+            #[cfg(target_os = "linux")]
+            {
+                match parsed {
+                    CidrTarget::V4(ip, 32) => {
+                        let map_path = format!("{}/allowlist", pin_path);
+                        if Path::new(&map_path).exists() {
+                            let mut hash_map = HashMap::<MapData, u32, RuleValue>::try_from(
+                                Map::HashMap(MapData::from_pin(&map_path)?),
+                            )?;
+                            hash_map.remove(&u32::from(ip))?;
+                            println!("{} IPv4 removed from allowlist.", "[SUCCESS]".green().bold());
+                        } else {
+                            anyhow::bail!("allowlist not pinned at {}. Run `attach` first.", map_path);
+                        }
+                    }
+                    CidrTarget::V4(ip, prefix) => {
+                        let map_path = format!("{}/cidr_allowlist_v4", pin_path);
+                        if Path::new(&map_path).exists() {
+                            let mut lpm = LpmTrie::<MapData, u32, RuleValue>::try_from(
+                                Map::LpmTrie(MapData::from_pin(&map_path)?),
+                            )?;
+                            lpm.remove(&LpmKey::new(prefix, u32::from(ip).to_be()))?;
+                            println!(
+                                "{} IPv4 CIDR /{prefix} removed from allowlist LPM Trie.",
+                                "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!(
+                                "cidr_allowlist_v4 not pinned at {}. Run `attach` first.",
+                                map_path
+                            );
+                        }
+                    }
+                    CidrTarget::V6(ip, 128) => {
+                        let map_path = format!("{}/allowlist_v6", pin_path);
+                        if Path::new(&map_path).exists() {
+                            let mut hash_map = HashMap::<MapData, [u8; 16], RuleValue>::try_from(
+                                Map::HashMap(MapData::from_pin(&map_path)?),
+                            )?;
+                            hash_map.remove(&ip.octets())?;
+                            println!(
+                                "{} IPv6 /128 removed from allowlist hash map.",
+                                "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!("allowlist_v6 not pinned at {}. Run `attach` first.", map_path);
+                        }
+                    }
+                    CidrTarget::V6(ip, prefix) => {
+                        let map_path = format!("{}/cidr_allowlist_v6", pin_path);
+                        if Path::new(&map_path).exists() {
+                            let mut lpm = LpmTrie::<MapData, [u8; 16], RuleValue>::try_from(
+                                Map::LpmTrie(MapData::from_pin(&map_path)?),
+                            )?;
+                            lpm.remove(&LpmKey::new(prefix, ip.octets()))?;
+                            println!(
+                                "{} IPv6 CIDR /{prefix} removed from allowlist LPM Trie.",
+                                "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!(
+                                "cidr_allowlist_v6 not pinned at {}. Run `attach` first.",
+                                map_path
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            println!("{} {:?} removed from allowlist.", "[OK]".green(), parsed);
+        }
+
         Commands::SetLimits {
             per_ip_pps,
             per_ip_burst,
             subnet_pps,
             subnet_burst,
-            pin_path,
         } => {
             let ip_pps = per_ip_pps.max(1);
             let sub_pps = subnet_pps.max(1);
@@ -788,7 +855,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Stats => {
-            let stats_path = format!("{}/stats", BPF_FS_PATH);
+            let stats_path = format!("{}/stats", pin_path);
             monitor_live_stats(&stats_path).await?;
         }
 
@@ -796,7 +863,7 @@ async fn main() -> Result<()> {
             run_exporter(&listen, &stats_path).await?;
         }
 
-        Commands::SetMode { mode, pin_path } => {
+        Commands::SetMode { mode } => {
             let val: u32 = match mode.as_str() {
                 "enforce" | "enforcing" => 0,
                 "monitor" | "monitor-only" => 1,
@@ -1167,7 +1234,7 @@ async fn monitor_live_stats(stats_path: &str) -> Result<()> {
 }
 
 /// Streams real-time forensic security incident events from kernel BPF RingBuffer.
-async fn monitor_security_events(json: bool, count: u64) -> Result<()> {
+async fn monitor_security_events(pin_path: &str, json: bool, count: u64) -> Result<()> {
     println!(
         "{}",
         "=====================================================".cyan()
@@ -1184,7 +1251,7 @@ async fn monitor_security_events(json: bool, count: u64) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        let ringbuf_path = format!("{}/events", BPF_FS_PATH);
+        let ringbuf_path = format!("{}/events", pin_path);
         if !Path::new(&ringbuf_path).exists() {
             eprintln!(
                 "[-] Error: Events ring buffer not found at {}. Is xdp-guard attached?",
@@ -1252,13 +1319,14 @@ async fn monitor_security_events(json: bool, count: u64) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         println!("[SIM] Security incident ring buffer listener ready. (Active on Linux kernel).");
-        let _ = (json, count);
+        let _ = (pin_path, json, count);
         Ok(())
     }
 }
 
 /// Dynamic rate-limit threshold auto-tuning daemon.
 async fn run_adaptive_tuner(
+    pin_path: &str,
     interval_secs: u64,
     multiplier: f32,
     min_pps: u64,
@@ -1284,8 +1352,8 @@ async fn run_adaptive_tuner(
 
     #[cfg(target_os = "linux")]
     {
-        let stats_path = format!("{}/stats", BPF_FS_PATH);
-        let config_path = format!("{}/adaptive_config", BPF_FS_PATH);
+        let stats_path = format!("{}/stats", pin_path);
+        let config_path = format!("{}/adaptive_config", pin_path);
 
         if !Path::new(&stats_path).exists() {
             eprintln!(
@@ -1380,7 +1448,7 @@ async fn run_adaptive_tuner(
     #[cfg(not(target_os = "linux"))]
     {
         println!("[SIM] Adaptive auto-tuning engine configured.");
-        let _ = (interval_secs, multiplier, min_pps, max_pps);
+        let _ = (pin_path, interval_secs, multiplier, min_pps, max_pps);
         Ok(())
     }
 }

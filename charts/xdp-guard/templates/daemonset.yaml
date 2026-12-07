@@ -45,10 +45,10 @@ spec:
               /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" &
               ATTACH_PID=$!
               trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true" INT TERM EXIT
-              wait "${ATTACH_PID}"
-              RC=$?
-              kill "${EXP_PID}" 2>/dev/null || true
-              exit "${RC}"
+              while kill -0 "${ATTACH_PID}" 2>/dev/null && kill -0 "${EXP_PID}" 2>/dev/null; do
+                sleep 2
+              done
+              exit 1
           env:
             - name: IFACE
               value: "{{ .Values.config.iface }}"
