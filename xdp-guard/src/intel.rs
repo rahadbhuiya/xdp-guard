@@ -76,15 +76,29 @@ fn ranges_overlap_u128(a: (u128, u128), b: (u128, u128)) -> bool {
     a.0 <= b.1 && b.0 <= a.1
 }
 
-fn read_system_dns_ips() -> Vec<IpAddr> {
+fn read_protected_hosts() -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Ok(ip) = IpAddr::from_str(tok) {
-                        ips.push(ip);
+    for path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines() {
+                if let Some(rest) = line.trim().strip_prefix("nameserver") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        if let Ok(ip) = IpAddr::from_str(tok) {
+                            ips.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(route) = std::fs::read_to_string("/proc/net/route") {
+        for line in route.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[1] == "00000000" {
+                if let Ok(gw_raw) = u32::from_str_radix(cols[2], 16) {
+                    if gw_raw != 0 {
+                        // /proc/net/route prints in_addr.s_addr in host-endian hex
+                        ips.push(IpAddr::V4(Ipv4Addr::from(gw_raw.to_ne_bytes())));
                     }
                 }
             }
@@ -141,9 +155,13 @@ fn cidr_overlaps_protected_v6(net: Ipv6Addr, prefix: u8, protected_hosts: &[IpAd
 
 /// Parse plain IPs and CIDRs (IPv4 and IPv6) from threat feed text without expanding large prefixes.
 /// Rejects overly broad prefixes (`< /12` IPv4, `< /19` IPv6) and any CIDR overlapping
-/// private, loopback, link-local, CGNAT, multicast, or system DNS resolver ranges.
+/// private, loopback, link-local, CGNAT, multicast, or system DNS/gateway ranges.
 pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
-    let protected_hosts = read_system_dns_ips();
+    let protected_hosts = read_protected_hosts();
+    parse_feed_entries_with(content, &protected_hosts)
+}
+
+pub fn parse_feed_entries_with(content: &str, protected_hosts: &[IpAddr]) -> Vec<FeedEntry> {
     let mut entries = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -620,7 +638,7 @@ mod tests {
 2001:db8::1/128
 2001:db8::2
 "#;
-        let entries = parse_feed_entries(feed);
+        let entries = parse_feed_entries_with(feed, &[]);
         assert_eq!(
             entries,
             vec![
@@ -644,6 +662,9 @@ mod tests {
 8.0.0.0/8
 172.0.0.0/11
 192.128.0.0/9
+192.160.0.0/12
+169.240.0.0/12
+100.64.0.0/12
 2000::/12
 10.0.0.0/8
 192.168.1.0/24
@@ -652,9 +673,11 @@ mod tests {
 100.64.0.1
 fe80::1
 fc00::/7
+1.1.1.1
 8.8.8.8
 "#;
-        let entries = parse_feed_entries(malicious);
+        let protected = [IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))];
+        let entries = parse_feed_entries_with(malicious, &protected);
         assert_eq!(entries, vec![FeedEntry::V4Host(Ipv4Addr::new(8, 8, 8, 8))]);
     }
 }

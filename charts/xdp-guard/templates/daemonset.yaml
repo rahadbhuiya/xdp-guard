@@ -44,7 +44,8 @@ spec:
               EXP_PID=$!
               /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" &
               ATTACH_PID=$!
-              trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true" INT TERM EXIT
+              trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true; exit 0" INT TERM
+              trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true" EXIT
               while kill -0 "${ATTACH_PID}" 2>/dev/null && kill -0 "${EXP_PID}" 2>/dev/null; do
                 sleep 2
               done

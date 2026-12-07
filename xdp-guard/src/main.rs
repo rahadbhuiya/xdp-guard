@@ -161,16 +161,16 @@ enum Commands {
         #[arg(short, long, default_value = "0.0.0.0:9184")]
         listen: String,
 
-        /// Pinned stats map path
-        #[arg(long, default_value = "/sys/fs/bpf/xdp_guard/stats")]
-        stats_path: String,
+        /// Pinned stats map path (defaults to `<pin_path>/stats`)
+        #[arg(long)]
+        stats_path: Option<String>,
     },
 
     /// Automatically synchronize dynamic Threat Intelligence feeds into eBPF BLOCKLIST_MAP
     SyncFeeds {
-        /// Pinned blocklist BPF map path
-        #[arg(long, default_value = "/sys/fs/bpf/xdp_guard/blocklist")]
-        map_path: String,
+        /// Pinned blocklist BPF map path (defaults to `<pin_path>/blocklist`)
+        #[arg(long)]
+        map_path: Option<String>,
 
         /// Synchronize Spamhaus DROP blocklist (CIDR + IP)
         #[arg(long, default_value_t = true)]
@@ -860,7 +860,8 @@ async fn main() -> Result<()> {
         }
 
         Commands::Exporter { listen, stats_path } => {
-            run_exporter(&listen, &stats_path).await?;
+            let resolved = stats_path.unwrap_or_else(|| format!("{}/stats", pin_path));
+            run_exporter(&listen, &resolved).await?;
         }
 
         Commands::SetMode { mode } => {
@@ -926,9 +927,10 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
+            let resolved_map_path = map_path.unwrap_or_else(|| format!("{}/blocklist", pin_path));
             if interval == 0 {
                 println!("Running single threat intelligence sync cycle...");
-                let stats = intel::run_threat_sync_cycle(&map_path, &providers, ttl).await?;
+                let stats = intel::run_threat_sync_cycle(&resolved_map_path, &providers, ttl).await?;
                 println!(
                     "{} Feed sync complete: {} parsed, {} unique IPs, {} synced to kernel BPF (Errors: {})",
                     "[SUCCESS]".green().bold(),
@@ -938,7 +940,7 @@ async fn main() -> Result<()> {
                     stats.errors
                 );
             } else {
-                intel::run_sync_daemon(&map_path, providers, interval, ttl).await?;
+                intel::run_sync_daemon(&resolved_map_path, providers, interval, ttl).await?;
             }
         }
     }

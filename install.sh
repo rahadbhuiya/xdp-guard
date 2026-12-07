@@ -37,8 +37,16 @@ echo "${BLUE}[*] Fetching latest release binary (with embedded eBPF ELF) from Gi
 LATEST_URL="https://github.com/rahadbhuiya/xdp-guard/releases/latest/download/xdp-guard-${TARGET}.tar.gz"
 TMP_DIR=$(mktemp -d)
 
-if curl -sSLf "$LATEST_URL" -o "$TMP_DIR/xdp-guard.tar.gz" 2>/dev/null; then
-    tar -xzf "$TMP_DIR/xdp-guard.tar.gz" -C "$TMP_DIR"
+TAR_NAME="xdp-guard-${TARGET}.tar.gz"
+if curl -sSLf "$LATEST_URL" -o "$TMP_DIR/$TAR_NAME" 2>/dev/null; then
+    if curl -sSLf "${LATEST_URL}.sha256" -o "$TMP_DIR/${TAR_NAME}.sha256" 2>/dev/null; then
+        (cd "$TMP_DIR" && sha256sum -c "${TAR_NAME}.sha256")
+    else
+        echo "${RED}Checksum file (${LATEST_URL}.sha256) missing; refusing unverified binary download.${NC}"
+        rm -rf "$TMP_DIR"
+        exit 1
+    fi
+    tar -xzf "$TMP_DIR/$TAR_NAME" -C "$TMP_DIR"
     install -m 755 "$TMP_DIR/xdp-guard" /usr/local/bin/xdp-guard
     rm -rf "$TMP_DIR"
 elif [ -f "Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
