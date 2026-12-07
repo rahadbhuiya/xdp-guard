@@ -44,13 +44,17 @@ spec:
               TARGET_IFACE=${IFACE:-$(ip route show default | awk '{print $5}' | head -n1)}
               TARGET_IFACE=${TARGET_IFACE:-eth0}
               TARGET_MODE=${XDP_MODE:-skb}
-              
-              echo "[+] Starting Prometheus Metrics Exporter on 0.0.0.0:9184..."
-              /usr/local/bin/xdp-guard exporter --listen "0.0.0.0:9184" &
+              EXTRA_FLAGS=""
+              if [ "${MONITOR_ONLY:-true}" = "true" ]; then
+                EXTRA_FLAGS="--monitor-only"
+              fi
+
+              echo "[+] Starting Prometheus Metrics Exporter on ${EXPORTER_BIND:-127.0.0.1}:9184..."
+              /usr/local/bin/xdp-guard exporter --listen "${EXPORTER_BIND:-127.0.0.1}:9184" &
               EXP_PID=$!
 
-              echo "[+] Attaching xdp-guard to ${TARGET_IFACE} (mode: ${TARGET_MODE})..."
-              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" &
+              echo "[+] Attaching xdp-guard to ${TARGET_IFACE} (mode: ${TARGET_MODE} ${EXTRA_FLAGS})..."
+              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" ${EXTRA_FLAGS} &
               ATTACH_PID=$!
 
               trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true; exit 0" INT TERM
@@ -64,6 +68,10 @@ spec:
               value: ""
             - name: XDP_MODE
               value: "skb"
+            - name: MONITOR_ONLY
+              value: "true"
+            - name: EXPORTER_BIND
+              value: "127.0.0.1"
           securityContext:
             privileged: false
             capabilities:

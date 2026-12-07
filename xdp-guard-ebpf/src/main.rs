@@ -219,8 +219,10 @@ fn try_consume_token(
     let new_tokens = elapsed_ns / safe_refill;
 
     if new_tokens > 0 {
-        state.tokens = (state.tokens + new_tokens).min(capacity);
-        state.last_update_ns += new_tokens * safe_refill;
+        state.tokens = state.tokens.saturating_add(new_tokens).min(capacity);
+        state.last_update_ns = state
+            .last_update_ns
+            .saturating_add(new_tokens.saturating_mul(safe_refill));
     }
 
     if state.tokens > 0 {
@@ -723,11 +725,13 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
     };
     let src_addr: [u8; 16] = unsafe { core::ptr::read_unaligned(src_addr_ptr) };
 
-    let next_hdr_ptr = match ptr_at::<u8>(ctx, l3_offset + 6) {
+    let nh_hl_ptr = match ptr_at::<[u8; 2]>(ctx, l3_offset + 6) {
         Some(ptr) => ptr,
         None => return Ok(xdp_action::XDP_PASS),
     };
-    let mut next_hdr: u8 = unsafe { core::ptr::read_unaligned(next_hdr_ptr) };
+    let nh_hl: [u8; 2] = unsafe { core::ptr::read_unaligned(nh_hl_ptr) };
+    let mut next_hdr: u8 = nh_hl[0];
+    let hop_limit: u8 = nh_hl[1];
     let mut l4_offset = l3_offset + Ipv6Hdr::LEN;
     let mut is_v6_fragment = false;
     let mut is_v6_nonfirst_fragment = false;
@@ -859,10 +863,16 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
         }
     }
 
-    if next_hdr == PROTO_ICMPV6 {
+    if next_hdr == PROTO_ICMPV6 && !is_v6_nonfirst_fragment {
         // Read 4-byte ICMPv6 header so LLVM emits `ptr + 4 > pkt_end` for the BPF verifier.
         if let Some(icmp_hdr_ptr) = ptr_at::<[u8; 4]>(ctx, l4_offset) {
             let icmp_type = unsafe { core::ptr::read_unaligned(icmp_hdr_ptr) }[0];
+            // RFC 4861 Neighbor Discovery (RS=133, RA=134, NS=135, NA=136, Redirect=137) requires hop_limit == 255.
+            // Exempt ND from admission/rate-limits so IPv6 floods cannot break gateway reachability.
+            if (133..=137).contains(&icmp_type) && hop_limit == 255 {
+                record_metric(true, packet_len);
+                return Ok(xdp_action::XDP_PASS);
+            }
             if icmp_type == ICMPV6_TYPE_ECHO_REQUEST {
                 let state = IPV6_RATE_LIMIT_MAP.get_ptr_mut(&src_addr);
                 if let Some(state_ptr) = state {

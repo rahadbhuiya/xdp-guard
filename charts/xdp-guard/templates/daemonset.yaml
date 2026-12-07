@@ -40,9 +40,13 @@ spec:
               TARGET_IFACE=${IFACE:-$(ip route show default | awk '{print $5}' | head -n1)}
               TARGET_IFACE=${TARGET_IFACE:-eth0}
               TARGET_MODE=${XDP_MODE:-skb}
-              /usr/local/bin/xdp-guard exporter --listen "0.0.0.0:{{ .Values.config.metricsPort }}" &
+              EXTRA_FLAGS=""
+              if [ "{{ .Values.config.monitorOnly }}" = "true" ]; then
+                EXTRA_FLAGS="--monitor-only"
+              fi
+              /usr/local/bin/xdp-guard exporter --listen "{{ .Values.config.exporterBind }}:{{ .Values.config.metricsPort }}" &
               EXP_PID=$!
-              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" &
+              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" ${EXTRA_FLAGS} &
               ATTACH_PID=$!
               trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true; exit 0" INT TERM
               trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true" EXIT
