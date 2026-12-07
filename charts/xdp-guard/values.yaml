@@ -10,7 +10,7 @@ config:
   mode: "skb"
   # Canary-safe default: count/log drops without dropping traffic until soak completes
   monitorOnly: true
-  # Bind address for Prometheus metrics exporter (use 127.0.0.1 unless scraping remotely via NetworkPolicy)
+  # Bind address for Prometheus metrics exporter. Set to "0.0.0.0" (with NetworkPolicy/firewall) if ServiceMonitor scrapes remotely.
   exporterBind: "127.0.0.1"
   # Port for Prometheus metrics exporter daemon
   metricsPort: 9184

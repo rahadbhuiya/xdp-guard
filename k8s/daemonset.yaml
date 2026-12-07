@@ -86,12 +86,14 @@ spec:
               protocol: TCP
           livenessProbe:
             httpGet:
+              host: 127.0.0.1
               path: /healthz
               port: 9184
             initialDelaySeconds: 5
             periodSeconds: 10
           readinessProbe:
             httpGet:
+              host: 127.0.0.1
               path: /healthz
               port: 9184
             initialDelaySeconds: 2

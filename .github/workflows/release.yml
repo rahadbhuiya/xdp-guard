@@ -98,14 +98,6 @@ jobs:
             xdp-guard-x86_64-unknown-linux-gnu.tar.gz
             xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
 
-      - name: Upload to GitHub Release
-        if: github.event_name == 'push'
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            xdp-guard-x86_64-unknown-linux-gnu.tar.gz
-            xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
-
       - name: Log in to GHCR
         if: github.event_name == 'push'
         uses: docker/login-action@v3
@@ -124,3 +116,11 @@ jobs:
           else
             docker build -t "${IMAGE}:dry-run" .
           fi
+
+      - name: Upload to GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            xdp-guard-x86_64-unknown-linux-gnu.tar.gz
+            xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256

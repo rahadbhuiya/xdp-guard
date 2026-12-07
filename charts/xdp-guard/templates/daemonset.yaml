@@ -73,12 +73,14 @@ spec:
               protocol: TCP
           livenessProbe:
             httpGet:
+              host: 127.0.0.1
               path: /healthz
               port: {{ .Values.config.metricsPort }}
             initialDelaySeconds: 5
             periodSeconds: 10
           readinessProbe:
             httpGet:
+              host: 127.0.0.1
               path: /healthz
               port: {{ .Values.config.metricsPort }}
             initialDelaySeconds: 2
