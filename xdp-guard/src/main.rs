@@ -1253,9 +1253,8 @@ async fn monitor_security_events(json: bool, count: u64) -> Result<()> {
     {
         println!("[SIM] Security incident ring buffer listener ready. (Active on Linux kernel).");
         let _ = (json, count);
+        Ok(())
     }
-
-    Ok(())
 }
 
 /// Dynamic rate-limit threshold auto-tuning daemon.
@@ -1382,9 +1381,8 @@ async fn run_adaptive_tuner(
     {
         println!("[SIM] Adaptive auto-tuning engine configured.");
         let _ = (interval_secs, multiplier, min_pps, max_pps);
+        Ok(())
     }
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
