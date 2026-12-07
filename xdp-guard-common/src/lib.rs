@@ -128,10 +128,6 @@ impl Default for AdaptiveConfig {
 }
 
 impl AdaptiveConfig {
-    pub fn compute_tuned(baseline_pps: u64, multiplier: f32, min_pps: u64, max_pps: u64) -> Self {
-        Self::compute_tightened(baseline_pps, baseline_pps, multiplier, min_pps, max_pps)
-    }
-
     /// Tighten per-IP limits inversely as host traffic surges above `baseline_host_pps`.
     /// Normal traffic (<= baseline * multiplier) keeps `max_pps`; flood surges scale down toward `min_pps`.
     pub fn compute_tightened(

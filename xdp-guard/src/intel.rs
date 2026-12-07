@@ -44,7 +44,27 @@ fn mask_v6(ip: Ipv6Addr, prefix: u8) -> Ipv6Addr {
     Ipv6Addr::from(u128::from(ip) & mask)
 }
 
+fn is_safe_public_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !is_cgnat
+}
+
+fn is_safe_public_v6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_ula && !is_link_local
+}
+
 /// Parse plain IPs and CIDRs (IPv4 and IPv6) from threat feed text without expanding large prefixes.
+/// Rejects overly broad prefixes (`< /8` IPv4, `< /19` IPv6) and private/loopback/link-local ranges.
 pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
     let mut entries = Vec::new();
     for line in content.lines() {
@@ -65,26 +85,35 @@ pub fn parse_feed_entries(content: &str) -> Vec<FeedEntry> {
                 continue;
             };
             match IpAddr::from_str(addr_str.trim()) {
-                Ok(IpAddr::V4(v4)) if prefix <= 32 => {
+                Ok(IpAddr::V4(v4)) if (8..=32).contains(&prefix) => {
+                    let masked = mask_v4(v4, prefix);
+                    if !is_safe_public_v4(masked) {
+                        continue;
+                    }
                     if prefix == 32 {
-                        entries.push(FeedEntry::V4Host(v4));
+                        entries.push(FeedEntry::V4Host(masked));
                     } else {
-                        entries.push(FeedEntry::V4Cidr(mask_v4(v4, prefix), prefix));
+                        entries.push(FeedEntry::V4Cidr(masked, prefix));
                     }
                 }
-                Ok(IpAddr::V6(v6)) if prefix <= 128 => {
+                Ok(IpAddr::V6(v6)) if (19..=128).contains(&prefix) => {
+                    let masked = mask_v6(v6, prefix);
+                    if !is_safe_public_v6(masked) {
+                        continue;
+                    }
                     if prefix == 128 {
-                        entries.push(FeedEntry::V6Host(v6));
+                        entries.push(FeedEntry::V6Host(masked));
                     } else {
-                        entries.push(FeedEntry::V6Cidr(mask_v6(v6, prefix), prefix));
+                        entries.push(FeedEntry::V6Cidr(masked, prefix));
                     }
                 }
                 _ => {}
             }
         } else if let Ok(addr) = IpAddr::from_str(token) {
             match addr {
-                IpAddr::V4(v4) => entries.push(FeedEntry::V4Host(v4)),
-                IpAddr::V6(v6) => entries.push(FeedEntry::V6Host(v6)),
+                IpAddr::V4(v4) if is_safe_public_v4(v4) => entries.push(FeedEntry::V4Host(v4)),
+                IpAddr::V6(v6) if is_safe_public_v6(v6) => entries.push(FeedEntry::V6Host(v6)),
+                _ => {}
             }
         }
     }
@@ -106,6 +135,7 @@ pub struct SyncStats {
     pub errors: usize,
 }
 
+#[cfg(test)]
 pub fn parse_spamhaus_drop(content: &str) -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
 
@@ -130,6 +160,7 @@ pub fn parse_spamhaus_drop(content: &str) -> Vec<Ipv4Addr> {
     ips
 }
 
+#[cfg(test)]
 pub fn parse_abuseipdb_feed(content: &str) -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
 
@@ -148,6 +179,7 @@ pub fn parse_abuseipdb_feed(content: &str) -> Vec<Ipv4Addr> {
     ips
 }
 
+#[cfg(test)]
 pub fn expand_cidr_v4(cidr: &str) -> Result<Vec<Ipv4Addr>> {
     let parts: Vec<&str> = cidr.split('/').collect();
     if parts.len() != 2 {
@@ -319,48 +351,6 @@ pub fn sync_entries_to_bpf_maps(
     {
         let _ = (map_path, rule);
         inserted_count = entries.len();
-    }
-
-    Ok(inserted_count)
-}
-
-pub fn sync_ips_to_bpf_map(map_path: &str, ips: &[Ipv4Addr], ttl_secs: u64) -> Result<usize> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-
-    let rule = RuleValue {
-        action: 1, // Drop
-        _pad: 0,
-        created_at: now,
-        ttl_secs,
-    };
-
-    let mut inserted_count = 0;
-
-    #[cfg(target_os = "linux")]
-    {
-        if Path::new(map_path).exists() {
-            let map_data = MapData::from_pin(map_path)?;
-            let map = Map::HashMap(map_data);
-            let mut hash_map = HashMap::<MapData, u32, RuleValue>::try_from(map)?;
-
-            for ip in ips {
-                let ip_u32 = u32::from(*ip);
-                if hash_map.insert(ip_u32, rule, 0).is_ok() {
-                    inserted_count += 1;
-                }
-            }
-        } else {
-            anyhow::bail!(
-                "Pinned BPF map not found at {}. Is xdp-guard attached?",
-                map_path
-            );
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (map_path, ips, rule);
-        inserted_count = ips.len();
     }
 
     Ok(inserted_count)
@@ -541,7 +531,7 @@ mod tests {
         let feed = r#"
 ; Spamhaus + custom CIDRs
 192.0.2.5/24 ; SBL100001
-10.20.0.0/16
+1.20.0.0/16
 203.0.113.7/32
 198.51.100.9,100
 2001:db8:1::/48
@@ -553,7 +543,7 @@ mod tests {
             entries,
             vec![
                 FeedEntry::V4Cidr(Ipv4Addr::new(192, 0, 2, 0), 24),
-                FeedEntry::V4Cidr(Ipv4Addr::new(10, 20, 0, 0), 16),
+                FeedEntry::V4Cidr(Ipv4Addr::new(1, 20, 0, 0), 16),
                 FeedEntry::V4Host(Ipv4Addr::new(203, 0, 113, 7)),
                 FeedEntry::V4Host(Ipv4Addr::new(198, 51, 100, 9)),
                 FeedEntry::V6Cidr("2001:db8:1::".parse().unwrap(), 48),
@@ -561,5 +551,25 @@ mod tests {
                 FeedEntry::V6Host("2001:db8::2".parse().unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_feed_entries_rejects_broad_and_private() {
+        let malicious = r#"
+0.0.0.0/0
+::/0
+1.0.0.0/4
+2000::/12
+10.0.0.0/8
+192.168.1.0/24
+127.0.0.1
+169.254.1.1
+100.64.0.1
+fe80::1
+fc00::/7
+8.8.8.8
+"#;
+        let entries = parse_feed_entries(malicious);
+        assert_eq!(entries, vec![FeedEntry::V4Host(Ipv4Addr::new(8, 8, 8, 8))]);
     }
 }

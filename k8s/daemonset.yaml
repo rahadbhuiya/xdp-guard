@@ -48,10 +48,16 @@ spec:
               echo "[+] Starting Prometheus Metrics Exporter on 0.0.0.0:9184..."
               /usr/local/bin/xdp-guard exporter --listen "0.0.0.0:9184" &
               EXP_PID=$!
-              trap "kill ${EXP_PID} 2>/dev/null || true" EXIT INT TERM
 
               echo "[+] Attaching xdp-guard to ${TARGET_IFACE} (mode: ${TARGET_MODE})..."
-              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}"
+              /usr/local/bin/xdp-guard attach --iface "${TARGET_IFACE}" --mode "${TARGET_MODE}" &
+              ATTACH_PID=$!
+
+              trap "kill ${ATTACH_PID} ${EXP_PID} 2>/dev/null || true" INT TERM EXIT
+              wait "${ATTACH_PID}"
+              RC=$?
+              kill "${EXP_PID}" 2>/dev/null || true
+              exit "${RC}"
           env:
             - name: IFACE
               value: ""
@@ -91,7 +97,6 @@ spec:
           volumeMounts:
             - name: bpf-fs
               mountPath: /sys/fs/bpf
-              mountPropagation: Bidirectional
             - name: kernel-modules
               mountPath: /lib/modules
               readOnly: true

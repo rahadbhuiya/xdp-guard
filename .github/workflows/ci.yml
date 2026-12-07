@@ -67,15 +67,29 @@ jobs:
           sudo ip netns exec xdp_ci_s ip link set veth_ci_s up
           sudo ip netns exec xdp_ci_s ip link set lo up
           sudo ip netns exec xdp_ci_s ./target/release/xdp-guard attach --iface veth_ci_s --mode skb --monitor-only > /tmp/xdp_attach.log 2>&1 &
-          ATTACH_PID=$!
           sleep 3
-          if ! kill -0 $ATTACH_PID 2>/dev/null; then
+          ATTACH_PID=$(pgrep -x xdp-guard | tail -n 1 || true)
+          if [ -z "$ATTACH_PID" ] || ! sudo kill -0 "$ATTACH_PID" 2>/dev/null; then
             cat /tmp/xdp_attach.log
             exit 1
           fi
           sudo ip netns exec xdp_ci_c ping -c 2 10.200.0.1
-          sudo nsenter -t $ATTACH_PID -m -n ./target/release/xdp-guard block 1.2.3.0/24 --ttl 2
+          sudo nsenter -t "$ATTACH_PID" -m -n ./target/release/xdp-guard set-mode enforce
+          sudo nsenter -t "$ATTACH_PID" -m -n ./target/release/xdp-guard block 10.200.0.2
+          if sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1; then
+            echo "ERROR: expected ping to be dropped after block 10.200.0.2"
+            exit 1
+          fi
+          sudo nsenter -t "$ATTACH_PID" -m -n ./target/release/xdp-guard unblock 10.200.0.2
+          sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1
+          sudo nsenter -t "$ATTACH_PID" -m -n ./target/release/xdp-guard block 10.200.0.0/24 --ttl 2
+          if sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1; then
+            echo "ERROR: expected ping to be dropped by CIDR /24 LPM rule"
+            exit 1
+          fi
+          sleep 7
+          sudo ip netns exec xdp_ci_c ping -c 1 -W 1 10.200.0.1
           sudo ip netns exec xdp_ci_s ./target/release/xdp-guard detach --iface veth_ci_s || true
-          sudo kill $ATTACH_PID 2>/dev/null || true
+          sudo kill "$ATTACH_PID" 2>/dev/null || true
           sudo ip netns del xdp_ci_c || true
           sudo ip netns del xdp_ci_s || true

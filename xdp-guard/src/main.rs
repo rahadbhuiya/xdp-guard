@@ -148,8 +148,18 @@ enum Commands {
         min_pps: u64,
 
         /// Maximum threshold PPS ceiling
-        #[arg(long, default_value_t = 500000)]
+        #[arg(long, default_value_t = 10000)]
         max_pps: u64,
+    },
+
+    /// Switch runtime filtering mode between `monitor` (XDP_PASS) and `enforce` (XDP_DROP)
+    SetMode {
+        /// Target mode: `enforce` or `monitor`
+        mode: String,
+
+        /// Custom BPF filesystem path for pinned maps
+        #[arg(long, default_value = BPF_FS_PATH)]
+        pin_path: String,
     },
 
     /// Run Prometheus metrics exporter HTTP daemon
@@ -192,6 +202,10 @@ enum Commands {
         /// Expiration TTL in seconds for synchronized IPs (0 = permanent)
         #[arg(long, default_value_t = 86400)]
         ttl: u64,
+
+        /// Allow insecure http:// custom feed URLs (disabled by default to prevent MITM poisoning)
+        #[arg(long, default_value_t = false)]
+        allow_insecure_feed: bool,
     },
 }
 
@@ -234,15 +248,8 @@ async fn main() -> Result<()> {
             {
                 let mut bpf = load_ebpf_program(&ebpf_path)?;
 
-                let program: &mut Xdp = bpf
-                    .program_mut("xdp_guard_filter")
-                    .context("Program 'xdp_guard_filter' not found in ELF")?
-                    .try_into()?;
-
-                program.load().context("program.load() failed")?;
-
-                // Configure MONITOR_ONLY_MAP and ADAPTIVE_CONFIG_MAP *before* attaching so
-                // there is zero enforcement window when starting in --monitor-only or custom limits.
+                // Configure MONITOR_ONLY_MAP and ADAPTIVE_CONFIG_MAP *before* borrowing `program`
+                // and attaching so there is zero enforcement window and no E0499 borrow conflict.
                 if let Some(map) = bpf.map_mut("MONITOR_ONLY_MAP") {
                     let mut arr = Array::<_, u32>::try_from(map)?;
                     arr.set(0, if monitor_only { 1u32 } else { 0u32 }, 0)?;
@@ -278,6 +285,13 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
+
+                let program: &mut Xdp = bpf
+                    .program_mut("xdp_guard_filter")
+                    .context("Program 'xdp_guard_filter' not found in ELF")?
+                    .try_into()?;
+
+                program.load().context("program.load() failed")?;
 
                 // Attach to each interface (multi-NIC / bonded LACP coordination)
                 // Automatically falls back hw -> drv -> skb when NIC driver lacks native XDP support.
@@ -505,7 +519,7 @@ async fn main() -> Result<()> {
                             hash_map.insert(u32::from(ip), rule, 0)?;
                             println!("{} IPv4 blocked in kernel.", "[SUCCESS]".green().bold());
                         } else {
-                            eprintln!("[-] Error: xdp-guard is not currently attached.");
+                            anyhow::bail!("blocklist not pinned at {}. Run `attach` first.", map_path);
                         }
                     }
                     CidrTarget::V4(ip, prefix) => {
@@ -520,8 +534,9 @@ async fn main() -> Result<()> {
                                 "[SUCCESS]".green().bold()
                             );
                         } else {
-                            eprintln!(
-                                "[-] Error: cidr_blocklist_v4 not pinned. Run `attach` first."
+                            anyhow::bail!(
+                                "cidr_blocklist_v4 not pinned at {}. Run `attach` first.",
+                                map_path
                             );
                         }
                     }
@@ -583,6 +598,8 @@ async fn main() -> Result<()> {
                                 "{} IPv4 removed from kernel map.",
                                 "[SUCCESS]".green().bold()
                             );
+                        } else {
+                            anyhow::bail!("blocklist not pinned at {}. Run `attach` first.", map_path);
                         }
                     }
                     CidrTarget::V4(ip, prefix) => {
@@ -595,6 +612,11 @@ async fn main() -> Result<()> {
                             println!(
                                 "{} IPv4 CIDR /{prefix} removed from LPM Trie.",
                                 "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!(
+                                "cidr_blocklist_v4 not pinned at {}. Run `attach` first.",
+                                map_path
                             );
                         }
                     }
@@ -659,6 +681,8 @@ async fn main() -> Result<()> {
                                 "{} Fast-path IPv4 allowlist updated.",
                                 "[SUCCESS]".green().bold()
                             );
+                        } else {
+                            anyhow::bail!("allowlist not pinned at {}. Run `attach` first.", map_path);
                         }
                     }
                     CidrTarget::V4(ip, prefix) => {
@@ -671,6 +695,11 @@ async fn main() -> Result<()> {
                             println!(
                                 "{} IPv4 CIDR /{prefix} allowlisted in LPM Trie.",
                                 "[SUCCESS]".green().bold()
+                            );
+                        } else {
+                            anyhow::bail!(
+                                "cidr_allowlist_v4 not pinned at {}. Run `attach` first.",
+                                map_path
                             );
                         }
                     }
@@ -767,6 +796,35 @@ async fn main() -> Result<()> {
             run_exporter(&listen, &stats_path).await?;
         }
 
+        Commands::SetMode { mode, pin_path } => {
+            let val: u32 = match mode.as_str() {
+                "enforce" | "enforcing" => 0,
+                "monitor" | "monitor-only" => 1,
+                other => anyhow::bail!("Invalid mode '{}'. Expected 'enforce' or 'monitor'.", other),
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let mon_pin = format!("{}/monitor_only", pin_path);
+                if !Path::new(&mon_pin).exists() {
+                    anyhow::bail!("monitor_only map not pinned at {}. Run `attach` first.", mon_pin);
+                }
+                let mut arr =
+                    Array::<MapData, u32>::try_from(Map::Array(MapData::from_pin(&mon_pin)?))?;
+                arr.set(0, val, 0)?;
+                println!(
+                    "{} Runtime mode set to {} (monitor_only={})",
+                    "[SUCCESS]".green().bold(),
+                    if val == 0 { "ENFORCE".red().bold() } else { "MONITOR-ONLY".yellow().bold() },
+                    val
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (pin_path, val);
+                println!("[SIM] Runtime mode set to {}", mode);
+            }
+        }
+
         Commands::SyncFeeds {
             map_path,
             spamhaus,
@@ -775,6 +833,7 @@ async fn main() -> Result<()> {
             custom_url,
             interval,
             ttl,
+            allow_insecure_feed,
         } => {
             let mut providers = Vec::new();
             if spamhaus {
@@ -786,6 +845,12 @@ async fn main() -> Result<()> {
                 });
             }
             if let Some(url) = custom_url {
+                if !allow_insecure_feed && !url.starts_with("https://") {
+                    anyhow::bail!(
+                        "Refusing non-HTTPS custom feed URL '{}'. Use https:// or pass --allow-insecure-feed.",
+                        url
+                    );
+                }
                 providers.push(intel::ThreatFeedProvider::CustomUrl(url));
             }
 
@@ -1208,7 +1273,7 @@ async fn run_adaptive_tuner(
         "  {} - Adaptive Rate-Limit Auto-Tuning Daemon",
         "XDP-GUARD".bold().green()
     );
-    println!("  Dynamic BPF Map Auto-Tuning | P95 Baseline Tracking");
+    println!("  Dynamic BPF Map Auto-Tuning | EWMA Baseline Tracking");
     println!(
         "  Interval: {}s | Multiplier: {:.1}x | Floor: {} pps | Ceiling: {} pps",
         interval_secs, multiplier, min_pps, max_pps
@@ -1358,7 +1423,19 @@ fn is_rule_expired(rule: &RuleValue, now_unix: u64) -> bool {
 
 #[cfg(target_os = "linux")]
 fn load_ebpf_program(ebpf_path: &str) -> Result<Ebpf> {
-    if ebpf_path != DEFAULT_EBPF_PATH || Path::new(ebpf_path).exists() {
+    if ebpf_path == DEFAULT_EBPF_PATH {
+        #[cfg(has_embedded_ebpf)]
+        {
+            let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/xdp-guard-ebpf"));
+            println!(
+                "[+] Loading embedded eBPF bytecode ({} bytes) into Linux kernel...",
+                bytes.len()
+            );
+            return Ebpf::load(bytes).context("Failed to load embedded eBPF program into kernel");
+        }
+    }
+
+    if Path::new(ebpf_path).exists() {
         println!(
             "Loading eBPF bytecode from {} into Linux kernel...",
             ebpf_path
@@ -1369,17 +1446,6 @@ fn load_ebpf_program(ebpf_path: &str) -> Result<Ebpf> {
         return Ebpf::load(&data).context("Failed to load eBPF program into kernel");
     }
 
-    #[cfg(has_embedded_ebpf)]
-    {
-        let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/xdp-guard-ebpf"));
-        println!(
-            "[+] Loading embedded eBPF bytecode ({} bytes) into Linux kernel...",
-            bytes.len()
-        );
-        return Ebpf::load(bytes).context("Failed to load embedded eBPF program into kernel");
-    }
-
-    #[cfg(not(has_embedded_ebpf))]
     anyhow::bail!(
         "eBPF bytecode not found at {} and no embedded ELF was compiled in. Run `cargo xtask build-ebpf` or pass `--ebpf-path`.",
         ebpf_path
