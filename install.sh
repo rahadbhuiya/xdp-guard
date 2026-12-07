@@ -24,7 +24,9 @@ case "$ARCH" in
         TARGET="x86_64-unknown-linux-gnu"
         ;;
     aarch64|arm64)
-        TARGET="aarch64-unknown-linux-gnu"
+        echo "${RED}Prebuilt release binaries are currently published for x86_64 only.${NC}"
+        echo "On ARM64, build from source: git clone https://github.com/rahadbhuiya/xdp-guard.git && cd xdp-guard && cargo xtask build-ebpf && cargo build --release --locked"
+        exit 1
         ;;
     *)
         echo "${RED}Unsupported architecture: $ARCH${NC}"

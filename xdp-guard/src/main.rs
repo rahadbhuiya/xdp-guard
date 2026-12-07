@@ -41,7 +41,7 @@ const DEFAULT_EBPF_PATH: &str = "target/bpfel-unknown-none/release/xdp-guard-ebp
 #[command(
     name = "xdp-guard",
     author = "Rahad Bhuiya",
-    version = "0.4.2",
+    version,
     about = "Production Linux XDP Firewall & Adaptive Rate Limiter in Rust (Aya)"
 )]
 struct Cli {

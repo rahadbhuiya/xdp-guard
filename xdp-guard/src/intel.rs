@@ -76,6 +76,22 @@ fn ranges_overlap_u128(a: (u128, u128), b: (u128, u128)) -> bool {
     a.0 <= b.1 && b.0 <= a.1
 }
 
+fn parse_proc_net_route_gateways(content: &str) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[1] == "00000000" {
+            if let Ok(gw_raw) = u32::from_str_radix(cols[2], 16) {
+                if gw_raw != 0 {
+                    // /proc/net/route prints in_addr.s_addr in host-endian hex
+                    ips.push(IpAddr::V4(Ipv4Addr::from(gw_raw.to_ne_bytes())));
+                }
+            }
+        }
+    }
+    ips
+}
+
 fn read_protected_hosts() -> Vec<IpAddr> {
     let mut ips = Vec::new();
     for path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
@@ -92,17 +108,7 @@ fn read_protected_hosts() -> Vec<IpAddr> {
         }
     }
     if let Ok(route) = std::fs::read_to_string("/proc/net/route") {
-        for line in route.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 3 && cols[1] == "00000000" {
-                if let Ok(gw_raw) = u32::from_str_radix(cols[2], 16) {
-                    if gw_raw != 0 {
-                        // /proc/net/route prints in_addr.s_addr in host-endian hex
-                        ips.push(IpAddr::V4(Ipv4Addr::from(gw_raw.to_ne_bytes())));
-                    }
-                }
-            }
-        }
+        ips.extend(parse_proc_net_route_gateways(&route));
     }
     ips
 }
@@ -183,7 +189,7 @@ pub fn parse_feed_entries_with(content: &str, protected_hosts: &[IpAddr]) -> Vec
             match IpAddr::from_str(addr_str.trim()) {
                 Ok(IpAddr::V4(v4)) if (12..=32).contains(&prefix) => {
                     let masked = mask_v4(v4, prefix);
-                    if cidr_overlaps_protected_v4(masked, prefix, &protected_hosts) {
+                    if cidr_overlaps_protected_v4(masked, prefix, protected_hosts) {
                         continue;
                     }
                     if prefix == 32 {
@@ -194,7 +200,7 @@ pub fn parse_feed_entries_with(content: &str, protected_hosts: &[IpAddr]) -> Vec
                 }
                 Ok(IpAddr::V6(v6)) if (19..=128).contains(&prefix) => {
                     let masked = mask_v6(v6, prefix);
-                    if cidr_overlaps_protected_v6(masked, prefix, &protected_hosts) {
+                    if cidr_overlaps_protected_v6(masked, prefix, protected_hosts) {
                         continue;
                     }
                     if prefix == 128 {
@@ -207,10 +213,10 @@ pub fn parse_feed_entries_with(content: &str, protected_hosts: &[IpAddr]) -> Vec
             }
         } else if let Ok(addr) = IpAddr::from_str(token) {
             match addr {
-                IpAddr::V4(v4) if !cidr_overlaps_protected_v4(v4, 32, &protected_hosts) => {
+                IpAddr::V4(v4) if !cidr_overlaps_protected_v4(v4, 32, protected_hosts) => {
                     entries.push(FeedEntry::V4Host(v4))
                 }
-                IpAddr::V6(v6) if !cidr_overlaps_protected_v6(v6, 128, &protected_hosts) => {
+                IpAddr::V6(v6) if !cidr_overlaps_protected_v6(v6, 128, protected_hosts) => {
                     entries.push(FeedEntry::V6Host(v6))
                 }
                 _ => {}
@@ -679,5 +685,19 @@ fc00::/7
         let protected = [IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))];
         let entries = parse_feed_entries_with(malicious, &protected);
         assert_eq!(entries, vec![FeedEntry::V4Host(Ipv4Addr::new(8, 8, 8, 8))]);
+    }
+
+    #[test]
+    fn test_parse_proc_net_route_gateways() {
+        let route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0
+eth0\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+        let gws = parse_proc_net_route_gateways(route);
+        assert_eq!(
+            gws,
+            vec![IpAddr::V4(Ipv4Addr::from(0x0100000Au32.to_ne_bytes()))]
+        );
     }
 }

@@ -7,13 +7,27 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   release-linux-x86_64:
     name: Build & Publish Linux x86_64 Release
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify Tag Matches Cargo Version
+        run: |
+          PKG_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          if [ "v${PKG_VER}" != "${GITHUB_REF_NAME}" ]; then
+            echo "ERROR: Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${PKG_VER}"
+            exit 1
+          fi
 
       - name: Install system dependencies
         run: |
@@ -36,12 +50,19 @@ jobs:
           cargo run --package xtask -- build-ebpf
           cargo +stable build --release --locked --package xdp-guard
 
-      - name: Package & Sign Checksum
+      - name: Package & Checksum
         run: |
           mkdir -p dist
           cp target/release/xdp-guard dist/xdp-guard
           tar -C dist -czf xdp-guard-x86_64-unknown-linux-gnu.tar.gz xdp-guard
           sha256sum xdp-guard-x86_64-unknown-linux-gnu.tar.gz > xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
+
+      - name: Generate Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            xdp-guard-x86_64-unknown-linux-gnu.tar.gz
+            xdp-guard-x86_64-unknown-linux-gnu.tar.gz.sha256
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
