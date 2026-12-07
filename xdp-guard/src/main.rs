@@ -75,6 +75,10 @@ enum Commands {
         /// Optional initial /24 subnet rate limit in packets/sec
         #[arg(long)]
         subnet_pps: Option<u64>,
+
+        /// Canary mode: record drops & emit events without dropping packets (always XDP_PASS)
+        #[arg(long, default_value_t = false)]
+        monitor_only: bool,
     },
 
     /// Detach XDP filter from interface(s) and unpin maps
@@ -204,6 +208,7 @@ async fn main() -> Result<()> {
             pin_path,
             per_ip_pps,
             subnet_pps,
+            monitor_only,
         } => {
             println!(
                 "{}",
@@ -365,6 +370,29 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                if let Some(map) = bpf.take_map("MONITOR_ONLY_MAP") {
+                    let mon_pin = format!("{}/monitor_only", pin_path);
+                    let _ = map.pin(&mon_pin);
+                    if let Ok(mut arr) =
+                        Array::<MapData, u32>::try_from(Map::Array(MapData::from_pin(&mon_pin)?))
+                    {
+                        let _ = arr.set(0, if monitor_only { 1u32 } else { 0u32 }, 0);
+                        if monitor_only {
+                            println!(
+                                "[!] MONITOR-ONLY MODE ACTIVE: packets are logged/counted but never dropped (XDP_PASS)"
+                            );
+                        }
+                    }
+                }
+
+                // Background TTL expiration sweeper for BLOCKLIST_MAP and IPV6_BLOCKLIST_MAP
+                let ttl_pin = pin_path.clone();
+                tokio::spawn(async move {
+                    loop {
+                        sleep(Duration::from_secs(5)).await;
+                        sweep_expired_blocklist_entries(&ttl_pin);
+                    }
+                });
 
                 let stats_map: Option<PerCpuArray<MapData, PacketStats>> =
                     bpf.take_map("STATS_MAP").and_then(|m| {
@@ -387,7 +415,7 @@ async fn main() -> Result<()> {
 
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (per_ip_pps, subnet_pps);
+                let _ = (per_ip_pps, subnet_pps, monitor_only);
                 println!("[i] Host OS is Windows/macOS. XDP kernel loader requires Linux.");
                 println!(
                     "[i] Target interface(s): {} (Mode: {})",
@@ -1233,6 +1261,48 @@ fn parse_cidr(input: &str) -> Result<CidrTarget> {
     }
 }
 
+fn is_rule_expired(rule: &RuleValue, now_unix: u64) -> bool {
+    rule.ttl_secs > 0 && now_unix >= rule.created_at.saturating_add(rule.ttl_secs)
+}
+
+#[cfg(target_os = "linux")]
+fn sweep_expired_blocklist_entries(pin_path: &str) {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if let Ok(md) = MapData::from_pin(format!("{}/blocklist", pin_path)) {
+        if let Ok(mut map) = HashMap::<MapData, u32, RuleValue>::try_from(Map::HashMap(md)) {
+            let expired: Vec<u32> = map
+                .iter()
+                .filter_map(|item| item.ok())
+                .filter(|(_, rule)| is_rule_expired(rule, now_unix))
+                .map(|(k, _)| k)
+                .collect();
+            for k in expired {
+                let _ = map.remove(&k);
+            }
+        }
+    }
+
+    if let Ok(md6) = MapData::from_pin(format!("{}/blocklist_v6", pin_path)) {
+        if let Ok(mut map6) =
+            HashMap::<MapData, [u8; 16], RuleValue>::try_from(Map::HashMap(md6))
+        {
+            let expired6: Vec<[u8; 16]> = map6
+                .iter()
+                .filter_map(|item| item.ok())
+                .filter(|(_, rule)| is_rule_expired(rule, now_unix))
+                .map(|(k, _)| k)
+                .collect();
+            for k in expired6 {
+                let _ = map6.remove(&k);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,5 +1323,15 @@ mod tests {
         );
         assert!(parse_cidr("192.0.2.0/33").is_err());
         assert!(parse_cidr("2001:db8::/129").is_err());
+    }
+
+    #[test]
+    fn test_rule_ttl_expiration() {
+        let perm = RuleValue { action: 1, _pad: 0, created_at: 100, ttl_secs: 0 };
+        assert!(!is_rule_expired(&perm, 99999));
+
+        let temp = RuleValue { action: 1, _pad: 0, created_at: 100, ttl_secs: 60 };
+        assert!(!is_rule_expired(&temp, 159));
+        assert!(is_rule_expired(&temp, 160));
     }
 }

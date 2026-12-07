@@ -111,6 +111,9 @@ static EVENTS_RINGBUF: RingBuf = RingBuf::with_byte_size(262144, 0);
 #[map]
 static ADAPTIVE_CONFIG_MAP: Array<AdaptiveConfig> = Array::<AdaptiveConfig>::with_max_entries(1, 0);
 
+#[map]
+static MONITOR_ONLY_MAP: Array<u32> = Array::<u32>::with_max_entries(1, 0);
+
 /// BPF_F_NO_PREALLOC (1) is required by the Linux kernel for LPM Trie maps.
 const BPF_F_NO_PREALLOC: u32 = 1;
 
@@ -388,10 +391,21 @@ fn record_icmpv6_flood_drop() {
     }
 }
 
+#[inline(always)]
+fn is_monitor_only() -> bool {
+    matches!(MONITOR_ONLY_MAP.get(0), Some(&v) if v != 0)
+}
+
 #[xdp]
 pub fn xdp_guard_filter(ctx: XdpContext) -> u32 {
     match try_xdp_guard(&ctx) {
-        Ok(action) => action,
+        Ok(action) => {
+            if action == xdp_action::XDP_DROP && is_monitor_only() {
+                xdp_action::XDP_PASS
+            } else {
+                action
+            }
+        }
         Err(_) => xdp_action::XDP_PASS, // On any parsing failure, safely pass to OS stack
     }
 }

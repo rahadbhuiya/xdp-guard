@@ -10,8 +10,6 @@ use std::{
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use xdp_guard_common::RuleValue;
 
 #[cfg(target_os = "linux")]
@@ -108,42 +106,26 @@ pub fn expand_cidr_v4(cidr: &str) -> Result<Vec<Ipv4Addr>> {
 }
 
 pub async fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
-    let stripped = url.strip_prefix("http://").unwrap_or(url);
-    let (host_port, path) = match stripped.find('/') {
-        Some(idx) => (&stripped[..idx], &stripped[idx..]),
-        None => (stripped, "/"),
-    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("xdp-guard-threat-sync/0.4.3")
+        .build()
+        .context("Failed to build HTTP/TLS client")?;
 
-    let (host, port) = match host_port.find(':') {
-        Some(idx) => (&host_port[..idx], host_port[idx + 1..].parse::<u16>()?),
-        None => (host_port, 80),
-    };
-
-    let mut stream = TcpStream::connect((host, port))
-        .await
-        .with_context(|| format!("Failed to connect to {}:{}", host, port))?;
-
-    let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xdp-guard-threat-sync/0.4.0\r\nConnection: close\r\n",
-        path, host
-    );
-
+    let mut req = client.get(url);
     for (k, v) in headers {
-        request.push_str(&format!("{}: {}\r\n", k, v));
+        req = req.header(*k, *v);
     }
-    request.push_str("\r\n");
 
-    stream.write_all(request.as_bytes()).await?;
-
-    let mut response_bytes = Vec::new();
-    stream.read_to_end(&mut response_bytes).await?;
-
-    let full_res = String::from_utf8_lossy(&response_bytes);
-    if let Some(body_idx) = full_res.find("\r\n\r\n") {
-        Ok(full_res[body_idx + 4..].to_string())
-    } else {
-        Ok(full_res.to_string())
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("Failed to fetch threat feed from {}", url))?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("Threat feed {} returned HTTP {}", url, status);
     }
+    resp.text().await.context("Failed to read threat feed body")
 }
 
 pub fn sync_ips_to_bpf_map(map_path: &str, ips: &[Ipv4Addr], ttl_secs: u64) -> Result<usize> {
@@ -200,7 +182,7 @@ pub async fn run_threat_sync_cycle(
         match provider {
             ThreatFeedProvider::SpamhausDrop => {
                 info!("Fetching Spamhaus DROP feed...");
-                match http_get("http://www.spamhaus.org/drop/drop.txt", &[]).await {
+                match http_get("https://www.spamhaus.org/drop/drop.txt", &[]).await {
                     Ok(body) => {
                         let ips = parse_spamhaus_drop(&body);
                         stats.total_parsed += ips.len();
@@ -223,7 +205,7 @@ pub async fn run_threat_sync_cycle(
                     headers.push(("Key", key_str.as_str()));
                     headers.push(("Accept", "text/plain"));
                 }
-                match http_get("http://api.abuseipdb.com/api/v2/blacklist", &headers).await {
+                match http_get("https://api.abuseipdb.com/api/v2/blacklist", &headers).await {
                     Ok(body) => {
                         let ips = parse_abuseipdb_feed(&body);
                         stats.total_parsed += ips.len();
