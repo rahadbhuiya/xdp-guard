@@ -48,6 +48,8 @@ fn cidr_bounds_v4(net: Ipv4Addr, prefix: u8) -> (u32, u32) {
     let start = u32::from(mask_v4(net, prefix));
     let host_mask = if prefix == 0 {
         u32::MAX
+    } else if prefix >= 32 {
+        0
     } else {
         u32::MAX >> prefix
     };
@@ -58,6 +60,8 @@ fn cidr_bounds_v6(net: Ipv6Addr, prefix: u8) -> (u128, u128) {
     let start = u128::from(mask_v6(net, prefix));
     let host_mask = if prefix == 0 {
         u128::MAX
+    } else if prefix >= 128 {
+        0
     } else {
         u128::MAX >> prefix
     };
