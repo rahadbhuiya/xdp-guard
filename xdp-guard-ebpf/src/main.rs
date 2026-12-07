@@ -740,7 +740,7 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
                 None => return Ok(xdp_action::XDP_PASS),
             };
             let ext_len = match ptr_at::<u8>(ctx, l4_offset + 1) {
-                Some(p) => unsafe { core::ptr::read_unaligned(p) } as usize,
+                Some(p) => unsafe { core::ptr::read_unaligned(p) as usize },
                 None => return Ok(xdp_action::XDP_PASS),
             };
             next_hdr = ext_next;
