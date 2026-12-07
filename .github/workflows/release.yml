@@ -81,7 +81,7 @@ jobs:
           grep -F "Attached XDP program to interface: lo" smoke.log
 
       - name: Generate Build Provenance Attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             xdp-guard-x86_64-unknown-linux-gnu.tar.gz
