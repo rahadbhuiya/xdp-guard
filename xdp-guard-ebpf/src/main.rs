@@ -732,34 +732,34 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
     let mut is_v6_fragment = false;
     let mut is_v6_nonfirst_fragment = false;
 
-    // Bounded walk of up to 4 IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60)
+    // Bounded walk of up to 4 IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, AH=51, DestOpts=60)
+    // Read 2/4-byte chunks so LLVM emits `ptr + len > pkt_end` rather than `ptr >= pkt_end`.
     for _ in 0..4 {
         if next_hdr == 0 || next_hdr == 43 || next_hdr == 60 {
-            let ext_next = match ptr_at::<u8>(ctx, l4_offset) {
+            let ext_hdr = match ptr_at::<[u8; 2]>(ctx, l4_offset) {
                 Some(p) => unsafe { core::ptr::read_unaligned(p) },
                 None => return Ok(xdp_action::XDP_PASS),
             };
-            let ext_len = match ptr_at::<u8>(ctx, l4_offset + 1) {
-                Some(p) => unsafe { core::ptr::read_unaligned(p) as usize },
+            next_hdr = ext_hdr[0];
+            l4_offset += (ext_hdr[1] as usize + 1) * 8;
+        } else if next_hdr == 51 {
+            let ah_hdr = match ptr_at::<[u8; 2]>(ctx, l4_offset) {
+                Some(p) => unsafe { core::ptr::read_unaligned(p) },
                 None => return Ok(xdp_action::XDP_PASS),
             };
-            next_hdr = ext_next;
-            l4_offset += (ext_len + 1) * 8;
+            next_hdr = ah_hdr[0];
+            l4_offset += (ah_hdr[1] as usize + 2) * 4;
         } else if next_hdr == 44 {
-            let ext_next = match ptr_at::<u8>(ctx, l4_offset) {
+            let frag_hdr = match ptr_at::<[u8; 4]>(ctx, l4_offset) {
                 Some(p) => unsafe { core::ptr::read_unaligned(p) },
                 None => return Ok(xdp_action::XDP_PASS),
             };
-            let frag_off_be = match ptr_at::<u16>(ctx, l4_offset + 2) {
-                Some(p) => unsafe { core::ptr::read_unaligned(p) },
-                None => return Ok(xdp_action::XDP_PASS),
-            };
-            let frag_field = u16::from_be(frag_off_be);
+            let frag_field = u16::from_be_bytes([frag_hdr[2], frag_hdr[3]]);
             is_v6_fragment = true;
             if (frag_field & 0xFFF8) != 0 {
                 is_v6_nonfirst_fragment = true;
             }
-            next_hdr = ext_next;
+            next_hdr = frag_hdr[0];
             l4_offset += 8;
         } else {
             break;
@@ -775,6 +775,22 @@ fn handle_ipv6(ctx: &XdpContext, l3_offset: usize, packet_len: u64) -> Result<u3
     }
 
     let now_ns = unsafe { bpf_ktime_get_ns() };
+
+    if next_hdr == 0 || next_hdr == 43 || next_hdr == 44 || next_hdr == 51 || next_hdr == 60 {
+        emit_event(
+            now_ns,
+            src_addr,
+            0,
+            0,
+            next_hdr,
+            drop_reasons::ADMISSION_EXHAUSTION,
+            6,
+            packet_len as u32,
+        );
+        record_admission_drop();
+        record_metric(false, packet_len);
+        return Ok(xdp_action::XDP_DROP);
+    }
 
     if unsafe {
         IPV6_BLOCKLIST_MAP.get(&src_addr).is_some() || CIDR_BLOCKLIST_V6.get(&lpm_v6_key).is_some()

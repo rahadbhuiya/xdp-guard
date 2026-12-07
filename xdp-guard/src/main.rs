@@ -314,9 +314,12 @@ async fn main() -> Result<()> {
                 for name in [
                     "blocklist",
                     "allowlist",
+                    "blocklist_v6",
+                    "allowlist_v6",
                     "stats",
                     "events",
                     "adaptive_config",
+                    "monitor_only",
                     "cidr_blocklist_v4",
                     "cidr_allowlist_v4",
                     "cidr_blocklist_v6",
@@ -331,6 +334,12 @@ async fn main() -> Result<()> {
                 }
                 if let Some(map) = bpf.take_map("ALLOWLIST_MAP") {
                     let _ = map.pin(format!("{}/allowlist", pin_path));
+                }
+                if let Some(map) = bpf.take_map("IPV6_BLOCKLIST_MAP") {
+                    let _ = map.pin(format!("{}/blocklist_v6", pin_path));
+                }
+                if let Some(map) = bpf.take_map("IPV6_ALLOWLIST_MAP") {
+                    let _ = map.pin(format!("{}/allowlist_v6", pin_path));
                 }
                 if let Some(map) = bpf.take_map("EVENTS_RINGBUF") {
                     let _ = map.pin(format!("{}/events", pin_path));
@@ -374,17 +383,19 @@ async fn main() -> Result<()> {
                 }
                 if let Some(map) = bpf.take_map("MONITOR_ONLY_MAP") {
                     let mon_pin = format!("{}/monitor_only", pin_path);
-                    let _ = map.pin(&mon_pin);
-                    if let Ok(mut arr) =
-                        Array::<MapData, u32>::try_from(Map::Array(MapData::from_pin(&mon_pin)?))
-                    {
-                        let _ = arr.set(0, if monitor_only { 1u32 } else { 0u32 }, 0);
-                        if monitor_only {
-                            println!(
-                                "[!] MONITOR-ONLY MODE ACTIVE: packets are logged/counted but never dropped (XDP_PASS)"
-                            );
-                        }
+                    map.pin(&mon_pin).with_context(|| {
+                        format!("Failed to pin MONITOR_ONLY_MAP at {}", mon_pin)
+                    })?;
+                    let mut arr =
+                        Array::<MapData, u32>::try_from(Map::Array(MapData::from_pin(&mon_pin)?))?;
+                    arr.set(0, if monitor_only { 1u32 } else { 0u32 }, 0)?;
+                    if monitor_only {
+                        println!(
+                            "[!] MONITOR-ONLY MODE ACTIVE: packets are logged/counted but never dropped (XDP_PASS)"
+                        );
                     }
+                } else if monitor_only {
+                    anyhow::bail!("MONITOR_ONLY_MAP not found in eBPF object; refusing to run --monitor-only");
                 }
 
                 // Background TTL expiration sweeper for BLOCKLIST_MAP and IPV6_BLOCKLIST_MAP
@@ -1276,6 +1287,23 @@ fn is_rule_expired(rule: &RuleValue, now_unix: u64) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn sweep_lpm_blocklist<K: aya::Pod>(path: &str, now_unix: u64) {
+    if let Ok(md) = MapData::from_pin(path) {
+        if let Ok(mut trie) = LpmTrie::<MapData, K, RuleValue>::try_from(Map::LpmTrie(md)) {
+            let expired: Vec<LpmKey<K>> = trie
+                .iter()
+                .filter_map(|item| item.ok())
+                .filter(|(_, rule)| is_rule_expired(rule, now_unix))
+                .map(|(k, _)| k)
+                .collect();
+            for k in expired {
+                let _ = trie.remove(&k);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn sweep_expired_blocklist_entries(pin_path: &str) {
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1311,6 +1339,9 @@ fn sweep_expired_blocklist_entries(pin_path: &str) {
             }
         }
     }
+
+    sweep_lpm_blocklist::<u32>(&format!("{}/cidr_blocklist_v4", pin_path), now_unix);
+    sweep_lpm_blocklist::<[u8; 16]>(&format!("{}/cidr_blocklist_v6", pin_path), now_unix);
 }
 
 #[cfg(test)]
