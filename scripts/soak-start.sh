@@ -133,8 +133,16 @@ status)
   echo
   drops=$(curl -s --max-time 2 http://127.0.0.1:9184/metrics 2>/dev/null | awk '/^xdp_guard_packets_dropped_total/ {print $2}')
   events=$(wc -l < "$EVENTS_LOG" 2>/dev/null || echo 0)
-  echo "would-drop packets: ${drops:-n/a} | events logged: ${events}"
-  echo "(if the first number keeps growing but the second does not, the event ring is stuck: sudo systemctl restart xdp-guard)"
+  restarts=$(systemctl show -p NRestarts --value xdp-guard-events 2>/dev/null || echo 0)
+  echo "would-drop packets since last attach: ${drops:-n/a}   (counter resets on every attach/restart)"
+  echo "events in log (all time, across restarts): ${events}"
+  echo "events service restarts: ${restarts:-0}"
+  if [ "${restarts:-0}" -gt 3 ] 2>/dev/null; then
+    echo "WARN: events service keeps restarting. Usually another 'xdp-guard monitor' holds the reader lock:"
+    echo "      sudo journalctl -u xdp-guard-events -n 10 --no-pager ; pgrep -a 'xdp-guard monitor'"
+  fi
+  echo "(Compare growth over time, not the totals: run status twice a minute apart while traffic flows;"
+  echo " if would-drop grows but the log does not, the event ring is stuck: sudo systemctl restart xdp-guard)"
   echo
   [ -f "$EVENTS_LOG" ] && { echo "Top drop reasons so far:"; command -v jq >/dev/null && jq -r .drop_reason "$EVENTS_LOG" | sort | uniq -c | sort -rn | head; } || true
   ;;
