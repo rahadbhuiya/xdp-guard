@@ -131,6 +131,11 @@ status)
   "$BIN" --pin-path "$PIN" stats 2>&1 | head -5 &
   sp=$!; sleep 3; kill "$sp" 2>/dev/null || true; wait "$sp" 2>/dev/null || true
   echo
+  drops=$(curl -s --max-time 2 http://127.0.0.1:9184/metrics 2>/dev/null | awk '/^xdp_guard_packets_dropped_total/ {print $2}')
+  events=$(wc -l < "$EVENTS_LOG" 2>/dev/null || echo 0)
+  echo "would-drop packets: ${drops:-n/a} | events logged: ${events}"
+  echo "(if the first number keeps growing but the second does not, the event ring is stuck: sudo systemctl restart xdp-guard)"
+  echo
   [ -f "$EVENTS_LOG" ] && { echo "Top drop reasons so far:"; command -v jq >/dev/null && jq -r .drop_reason "$EVENTS_LOG" | sort | uniq -c | sort -rn | head; } || true
   ;;
 

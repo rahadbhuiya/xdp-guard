@@ -84,6 +84,8 @@ Because the XDP link is bound to the `attach` process, restarting `xdp-guard.ser
 
 ### Telemetry Collection
 
+**Only one process may read the event ring buffer.** The `xdp-guard-events` unit is that reader. Do not run `xdp-guard monitor` by hand while it is running: use `tail -f /var/log/xdp-guard-events.jsonl`. (Two readers corrupt the shared consumer position, the kernel then stops accepting events, and the log silently stops growing until `systemctl restart xdp-guard`. Newer builds refuse to start a second `monitor`.) Sanity check: `soak-start.sh status` prints would-drop packets next to events logged; the two should grow together.
+
 ```bash
 sudo xdp-guard monitor --json | grep --line-buffered '^{' >> /var/log/xdp-guard-events.jsonl
 ```

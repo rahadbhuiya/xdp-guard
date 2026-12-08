@@ -1235,6 +1235,63 @@ async fn monitor_live_stats(stats_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Max consecutive undersized/garbage ring buffer records before `monitor` gives up.
+/// A healthy kernel program only ever writes full `SecurityEvent` records, so a long run of
+/// anything else means the shared consumer position is corrupt and continuing would just spin.
+const MAX_INVALID_RING_STREAK: u32 = 4096;
+
+/// Lock file path used to keep a single `monitor` consumer per pin path.
+fn monitor_lock_path(pin_path: &str, dir: &Path) -> std::path::PathBuf {
+    let tag: String = pin_path
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    dir.join(format!("xdp-guard-monitor{}.lock", tag))
+}
+
+/// Takes an exclusive advisory lock so only one process reads the events ring buffer.
+///
+/// Aya caches the consumer position per reader and writes it back to the position page that all
+/// readers share. Two concurrent readers therefore overwrite each other's position; observed
+/// effect: one reader spins re-printing old events and the kernel stops accepting new ones
+/// (ring looks full), silently killing the event log until xdp-guard is re-attached.
+#[cfg(target_os = "linux")]
+fn acquire_monitor_lock(pin_path: &str) -> Result<std::fs::File> {
+    use std::fs::{OpenOptions, TryLockError};
+
+    let mut last_err = None;
+    for dir in [Path::new("/run"), std::env::temp_dir().as_path()] {
+        let lock_path = monitor_lock_path(pin_path, dir);
+        let file = match OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = Some(anyhow::Error::new(e).context(format!(
+                    "cannot open monitor lock file {}",
+                    lock_path.display()
+                )));
+                continue;
+            }
+        };
+        return match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(anyhow::anyhow!(
+                "another `xdp-guard monitor` is already reading the event ring buffer (lock: {}). \
+Running two readers corrupts the ring buffer position and stops event delivery. \
+Use `tail -f` on the event log file (e.g. /var/log/xdp-guard-events.jsonl) instead.",
+                lock_path.display()
+            )),
+            Err(TryLockError::Error(e)) => Err(anyhow::Error::new(e)
+                .context(format!("cannot lock {}", lock_path.display()))),
+        };
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no usable directory for monitor lock")))
+}
+
 /// Streams real-time forensic security incident events from kernel BPF RingBuffer.
 async fn monitor_security_events(pin_path: &str, json: bool, count: u64) -> Result<()> {
     println!(
@@ -1262,14 +1319,30 @@ async fn monitor_security_events(pin_path: &str, json: bool, count: u64) -> Resu
             return Ok(());
         }
 
+        // Must be taken before the ring buffer is opened and held until the function returns.
+        let _monitor_lock = acquire_monitor_lock(pin_path)?;
+
         let map_data = MapData::from_pin(&ringbuf_path)?;
         let map = Map::RingBuf(map_data);
         let mut ring_buf = aya::maps::RingBuf::<MapData>::try_from(map)?;
 
         let mut events_seen = 0u64;
+        let mut invalid_streak = 0u32;
         loop {
             while let Some(item) = ring_buf.next() {
-                if item.len() >= std::mem::size_of::<SecurityEvent>() {
+                if item.len() < std::mem::size_of::<SecurityEvent>() {
+                    invalid_streak += 1;
+                    if invalid_streak > MAX_INVALID_RING_STREAK {
+                        anyhow::bail!(
+                            "event ring buffer position looks corrupt ({} consecutive invalid records). \
+Restart xdp-guard to re-create the ring buffer; make sure only one `monitor` reader runs.",
+                            invalid_streak
+                        );
+                    }
+                    continue;
+                }
+                invalid_streak = 0;
+                {
                     let event: SecurityEvent =
                         bytemuck::pod_read_unaligned(&item[..std::mem::size_of::<SecurityEvent>()]);
                     let src_ip_str = if event.ip_version == 4 {
@@ -1581,6 +1654,32 @@ fn sweep_expired_blocklist_entries(pin_path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_monitor_lock_is_exclusive() {
+        let pin = format!("/tmp/xdp-guard-test-pin-{}", std::process::id());
+        let first = acquire_monitor_lock(&pin).expect("first reader gets the lock");
+        let second = acquire_monitor_lock(&pin);
+        assert!(second.is_err(), "second reader must be refused");
+        assert!(second.unwrap_err().to_string().contains("already reading"));
+        drop(first);
+        assert!(
+            acquire_monitor_lock(&pin).is_ok(),
+            "lock is released when the first reader exits"
+        );
+        let _ = std::fs::remove_file(monitor_lock_path(&pin, Path::new("/run")));
+        let _ = std::fs::remove_file(monitor_lock_path(&pin, &std::env::temp_dir()));
+    }
+
+    #[test]
+    fn test_monitor_lock_path_is_per_pin_path() {
+        let a = monitor_lock_path("/sys/fs/bpf/xdp_guard", Path::new("/run"));
+        let b = monitor_lock_path("/sys/fs/bpf/other", Path::new("/run"));
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().starts_with("/run/xdp-guard-monitor"));
+        assert!(!a.to_string_lossy()[5..].contains('/'));
+    }
 
     #[test]
     fn test_parse_cidr_v4_and_v6() {
