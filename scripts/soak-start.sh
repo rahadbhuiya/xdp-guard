@@ -134,11 +134,16 @@ status)
   drops=$(curl -s --max-time 2 http://127.0.0.1:9184/metrics 2>/dev/null | awk '/^xdp_guard_packets_dropped_total/ {print $2}')
   events=$(wc -l < "$EVENTS_LOG" 2>/dev/null || echo 0)
   restarts=$(systemctl show -p NRestarts --value xdp-guard-events 2>/dev/null || echo 0)
+  since=$(systemctl show -p ActiveEnterTimestamp --value xdp-guard-events 2>/dev/null || true)
+  up_s=-1
+  [ -n "$since" ] && up_s=$(( $(date +%s) - $(date -d "$since" +%s 2>/dev/null || echo "$(date +%s)") ))
   echo "would-drop packets since last attach: ${drops:-n/a}   (counter resets on every attach/restart)"
   echo "events in log (all time, across restarts): ${events}"
-  echo "events service restarts: ${restarts:-0}"
-  if [ "${restarts:-0}" -gt 3 ] 2>/dev/null; then
-    echo "WARN: events service keeps restarting. Usually another 'xdp-guard monitor' holds the reader lock:"
+  echo "events service: ${restarts:-0} restart(s) since systemd last reset it, running for ${up_s}s"
+  # NRestarts is cumulative; only a recent (re)start means it may be crash-looping right now.
+  if [ "${restarts:-0}" -gt 3 ] 2>/dev/null && [ "$up_s" -ge 0 ] && [ "$up_s" -lt 60 ]; then
+    echo "WARN: events service restarted less than a minute ago and has restarted ${restarts} times."
+    echo "      Usually another 'xdp-guard monitor' holds the reader lock:"
     echo "      sudo journalctl -u xdp-guard-events -n 10 --no-pager ; pgrep -a 'xdp-guard monitor'"
   fi
   echo "(Compare growth over time, not the totals: run status twice a minute apart while traffic flows;"
