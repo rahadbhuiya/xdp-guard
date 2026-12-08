@@ -36,6 +36,15 @@ CI verifies that `xdp-guard` compiles, passes the verifier, and drops packets on
 
 ## Phase 1: Monitor-Only Soak (7-14 Days)
 
+**Shortcut:** `scripts/soak-start.sh` automates Phase 0 + the setup below (always starts in `--monitor-only`):
+
+```bash
+sudo scripts/soak-start.sh start -i eth0 -a 198.51.100.0/24
+sudo scripts/soak-start.sh status
+sudo scripts/soak-start.sh enforce -m 10   # arms dead-man switch, then sets enforce
+sudo scripts/soak-start.sh stop -i eth0
+```
+
 Run in `--monitor-only` so `xdp-guard` logs and counts what it would drop without dropping real traffic.
 
 ### Systemd Units
