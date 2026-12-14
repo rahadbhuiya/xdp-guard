@@ -16,4 +16,4 @@ user = ["dep:aya"]
 
 [dependencies]
 bytemuck = { version = "1.16", default-features = false, features = ["derive"] }
-aya = { version = "0.13", default-features = false, optional = true }
+aya = { version = "0.16", default-features = false, optional = true }
