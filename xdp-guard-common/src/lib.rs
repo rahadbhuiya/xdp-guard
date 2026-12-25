@@ -216,4 +216,40 @@ mod tests {
         assert_eq!(cfg_floor.per_ip_refill_ns, 1_000_000); // 1000 pps floor
         assert_eq!(cfg_floor.per_ip_capacity, 500);
     }
+
+    #[test]
+    fn fuzz_security_event_arbitrary_bytes() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut buf = [0u8; 40];
+        for _ in 0..100_000 {
+            for chunk in buf.chunks_exact_mut(8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                chunk.copy_from_slice(&seed.to_le_bytes());
+            }
+            let ev: &SecurityEvent = bytemuck::from_bytes(&buf);
+            let reason = drop_reasons::as_str(ev.drop_reason);
+            assert!(!reason.is_empty());
+        }
+    }
+
+    #[test]
+    fn stress_adaptive_config_extreme_inputs() {
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        for _ in 0..100_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let cur = seed;
+            let base = (seed >> 16) ^ 0x5555;
+            let mult = ((seed & 0xffff) as f32) / 100.0;
+            let min_p = (seed >> 48) % 5000;
+            let max_p = (seed >> 32) % 200_000;
+            let cfg = AdaptiveConfig::compute_tightened(cur, base, mult, min_p, max_p);
+            assert_eq!(cfg.enabled, 1);
+            assert!(cfg.per_ip_refill_ns >= 1);
+            assert!(cfg.subnet_refill_ns >= 1);
+            assert!(cfg.per_ip_capacity >= 10);
+            assert!(cfg.subnet_capacity >= cfg.per_ip_capacity);
+        }
+    }
 }

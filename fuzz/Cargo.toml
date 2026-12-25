@@ -1,0 +1,22 @@
+[package]
+name = "xdp-guard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytemuck = "1.14"
+xdp-guard-common = { path = "../xdp-guard-common" }
+
+[workspace]
+
+[[bin]]
+name = "fuzz_common_pod"
+path = "fuzz_targets/fuzz_common_pod.rs"
+test = false
+doc = false
+bench = false

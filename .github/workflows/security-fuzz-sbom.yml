@@ -1,0 +1,51 @@
+name: Security, Fuzz & SBOM
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stress-and-fuzz:
+    name: Stress Tests & libFuzzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run release stress & property tests
+        run: cargo +stable test --release --package xdp-guard-common
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Run libFuzzer (fuzz_common_pod, 15s)
+        run: |
+          cd fuzz
+          cargo +nightly fuzz run fuzz_common_pod -- -max_total_time=15 -rss_limit_mb=2048
+
+  sbom:
+    name: Generate CycloneDX SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: xdp-guard-sbom.cdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: xdp-guard-sbom
+          path: xdp-guard-sbom.cdx.json
